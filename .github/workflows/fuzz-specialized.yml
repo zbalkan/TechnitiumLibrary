@@ -113,6 +113,7 @@ jobs:
           path: ${{ runner.temp }}/corpus-snapshot/
           if-no-files-found: warn
           retention-days: 30
+          overwrite: true
 
       - name: Replay candidate findings with clean harness
         if: always()
@@ -149,6 +150,7 @@ jobs:
           path: ${{ runner.temp }}/dns-${{ matrix.target }}-results.tar.gz
           if-no-files-found: warn
           retention-days: 30
+          overwrite: true
 
       - name: Fail on saved parser crashes
         run: |

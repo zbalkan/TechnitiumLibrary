@@ -310,7 +310,7 @@ def diff(expected: dict[str, Any], actual: dict[str, Any], scope: str) -> list[s
             continue
         exp_norm, act_norm = _normalise(want), _normalise(actual[key])
         if exp_norm != act_norm:
-            problems.append(f"{scope}.{key}: expected {want!r}, server has {actual[key]!r}")
+            problems.append(f"{scope}.{key}: values differ")
     return problems
 
 
@@ -326,10 +326,26 @@ def build_query(qname: str, qtype: int, txid: int, *, recursion_desired: bool = 
     # recursion to reach Technitium's blocking handler.
     flags = 0x0100 if recursion_desired else 0x0000
     header = struct.pack("!HHHHHH", txid, flags, 1, 0, 0, 0)
-    labels = b"".join(
-        bytes([len(part)]) + part.encode("ascii") for part in qname.rstrip(".").split(".") if part
-    )
-    return header + labels + b"\x00" + struct.pack("!HH", qtype, 1)
+    name = qname.rstrip(".")
+    if not name:
+        labels = []
+    else:
+        labels = name.split(".")
+    wire = bytearray()
+    for part in labels:
+        if not part:
+            raise FixtureError("DNS name contains an empty label")
+        try:
+            label = part.encode("ascii")
+        except UnicodeEncodeError as exc:
+            raise FixtureError("DNS name must contain only ASCII labels") from exc
+        if len(label) > 63:
+            raise FixtureError("DNS label exceeds 63 bytes")
+        wire.append(len(label))
+        wire.extend(label)
+    if len(wire) + 1 > 255:
+        raise FixtureError("DNS name exceeds 255 wire bytes")
+    return header + bytes(wire) + b"\x00" + struct.pack("!HH", qtype, 1)
 
 
 @dataclass
@@ -351,7 +367,7 @@ def _skip_pointer(data: bytes, offset: int, label: int) -> int:
 
 
 def _skip_label(data: bytes, offset: int, label: int, wire_length: int) -> int:
-    if wire_length + label + 1 > 255 or offset + label > len(data):
+    if wire_length + label > 254 or offset + label > len(data):
         raise FixtureError("truncated or oversized name")
     return offset + label
 

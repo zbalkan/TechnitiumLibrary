@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import socket
 import struct
 import sys
@@ -86,7 +87,7 @@ SCENARIOS = ("fragmented", "sequential", "pipelined", "partial-prefix",
 
 
 def run(host: str, port: int, timeout: float = 2) -> dict:
-    if timeout <= 0:
+    if not (math.isfinite(timeout) and timeout > 0):
         raise ValueError("timeout must be positive")
     report = {"status": "passed", "scenarios": {}, "failure": None}
     initial = fuzz_dns.probe(host, port)

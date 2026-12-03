@@ -84,7 +84,7 @@ class FakeTechnitium:
             return self._json({"status": "invalid-token", "errorMessage": "Invalid token"})
 
         handler = getattr(self, "_" + path.removeprefix("/api/").replace("/", "_"), None)
-        if handler is None:
+        if handler is None or not callable(handler) or handler.__name__ in {"_json", "_ok", "_error"}:
             return 404, "text/plain", b"not found"
         return handler(params, body, content_type)
 

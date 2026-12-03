@@ -81,9 +81,13 @@ def check_dns(profile: tdns.Profile, host: str, port: int) -> list[str]:
     problems = []
     for zone in profile.zones:
         problems.extend(_check_soa(zone, host, port))
-    zone_names = {zone.name for zone in profile.zones}
+    zone_names = {zone.name.lower().rstrip(".") for zone in profile.zones}
     for domain in profile.blocked:
-        if not any(domain == zone or domain.endswith(f".{zone}") for zone in zone_names):
+        fqdn = domain.lower().rstrip(".")
+        # Authoritative zones intercept these queries before recursive blocking.
+        if any(fqdn == zone or fqdn.endswith(f".{zone}") for zone in zone_names):
+            problems.append(f"blocked domain {domain}: overlaps authoritative fixture zone; cannot verify blocking")
+        else:
             problems.extend(_check_blocked(domain, host, port))
     return problems
 

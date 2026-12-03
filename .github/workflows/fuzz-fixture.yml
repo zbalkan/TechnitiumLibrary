@@ -9,6 +9,9 @@ on:
   pull_request:
     paths:
       - "fuzzing/fixture/**"
+      - "TechnitiumLibrary.Net/**"
+      - "TechnitiumLibrary.ByteTree/**"
+      - "TechnitiumLibrary.Security.OTP/**"
       - ".github/workflows/fuzz-fixture.yml"
 
 concurrency:

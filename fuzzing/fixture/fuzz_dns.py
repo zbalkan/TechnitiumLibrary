@@ -2,6 +2,7 @@
 """Deterministic, bounded DNS packet fuzzing. Not coverage-guided."""
 import argparse
 import json
+import math
 import random
 import socket
 import struct
@@ -17,7 +18,7 @@ def corpus(seed, count):
     base = tdns.build_query("plain.test", 1, 1)
     samples = [("empty", b""), ("short", b"\0" * 11),
                ("compression-loop", base[:12] + b"\xc0\x0c\x00\x01\x00\x01"),
-               ("oversized-label", base[:12] + b"\xff" + base[13:]),
+               ("out-of-range-pointer", base[:12] + b"\xff" + base[13:]),
                ("truncated", base[:-1]),
                ("zero-questions", base[:4] + b"\0\0" + base[6:])][:count]
     while len(samples) < count:
@@ -117,7 +118,7 @@ def _health_failure(phase, reason, name, payload):
 
 
 def run(host, port, seed, count, interval, timeout):
-    if interval < 1 or timeout <= 0:
+    if interval < 1 or not (math.isfinite(timeout) and timeout > 0):
         raise ValueError("interval and timeout must be positive")
     report = {"status": "passed", "seed": seed, "count": count,
               "packets_sent": 0, "attempts": 0, "outcomes": {}, "failure": None}

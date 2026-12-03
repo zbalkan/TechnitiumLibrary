@@ -43,31 +43,39 @@ def zone_exists(client: tdns.Client, name: str) -> bool:
 
 
 def apply_zone(client: tdns.Client, zone: tdns.Zone) -> None:
+    # Validate all local inputs before deleting an existing authoritative zone.
+    text = zone.file.read_text(encoding="utf-8") if zone.file is not None else None
+    sign_form = ({k: tdns.to_form_value(k, v, frozenset()) for k, v in zone.sign.items()}
+                 if zone.sign else None)
+    if sign_form is not None:
+        sign_form["zone"] = zone.name
+    options_form = tdns.zone_options_form(zone) if zone.options else None
+
     if zone_exists(client, zone.name):
         client.call("/api/zones/delete", {"zone": zone.name})
     client.call("/api/zones/create", {"zone": zone.name, "type": zone.type})
 
-    if zone.file is not None:
-        text = zone.file.read_text(encoding="utf-8")
+    if text is not None:
         client.call_text(
             "/api/zones/import",
             {"zone": zone.name, "overwrite": "true", "overwriteZone": "false"},
             text,
         )
 
-    if zone.sign:
-        params = {k: tdns.to_form_value(k, v, frozenset()) for k, v in zone.sign.items()}
-        params["zone"] = zone.name
-        client.call("/api/zones/dnssec/sign", params)
+    if sign_form is not None:
+        client.call("/api/zones/dnssec/sign", sign_form)
 
-    if zone.options:
-        client.call("/api/zones/options/set", tdns.zone_options_form(zone))
+    if options_form is not None:
+        client.call("/api/zones/options/set", options_form)
 
     state = "signed" if zone.sign else "unsigned"
     print(f"zone {zone.name}: created, {state}, {len(zone.options)} options")
 
 
 def apply_blocked(client: tdns.Client, domains: list[str]) -> None:
+    # CI runs this only against its disposable, dedicated DNS Server container.
+    # Flush prevents previously configured domains leaking into later campaigns.
+    client.call("/api/blocked/flush")
     for domain in domains:
         client.call("/api/blocked/add", {"domain": domain})
     print(f"blocked: {len(domains)} domains")

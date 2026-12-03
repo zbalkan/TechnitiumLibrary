@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import math
 import sys
 import time
@@ -28,7 +29,8 @@ def main(argv: list[str]) -> int:
     while time.monotonic() < deadline:
         try:
             tdns.client_from_env(timeout=max(0.001, deadline - time.monotonic()))
-        except (tdns.ApiError, urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+        except (tdns.ApiError, urllib.error.URLError, http.client.HTTPException,
+                ConnectionError, TimeoutError) as exc:
             last_error = str(exc)
             remaining = deadline - time.monotonic()
             if remaining > 0:

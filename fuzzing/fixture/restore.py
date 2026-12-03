@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Restore a fixture backup into a running Technitium DNS Server.
 
-Used between fuzzing rounds to reset zone and cache-related state. Logs in
+Manual, explicitly authorised operation; not used by fuzzing CI while
+backup consistency is unverified. Cache flushing is optional. Logs in
 fresh on every call, since session tokens expire (30 minutes by default).
 """
 
@@ -19,8 +20,13 @@ def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--backup", required=True, type=Path, help="backup zip from provision.py")
     parser.add_argument("--flush-cache", action="store_true", help="also flush the DNS cache")
+    parser.add_argument("--delete-existing-files", action="store_true",
+                        help="explicitly authorise destructive replacement of existing zone files")
     args = parser.parse_args(argv)
 
+    if not args.delete_existing_files:
+        print("restore refused: --delete-existing-files is required", file=sys.stderr)
+        return 1
     query = {**BACKUP_ITEMS, "deleteExistingFiles": "true"}
     try:
         data = args.backup.read_bytes()

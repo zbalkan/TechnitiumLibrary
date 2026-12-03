@@ -101,7 +101,7 @@ def _exception_headers(record: list[str]):
     for index, line in enumerate(record):
         first = True
         for match in EXCEPTION.finditer(line):
-            if not match.group(1).endswith(("Exception", "Error")):
+            if match.group(1) == "Error" or not match.group(1).endswith(("Exception", "Error")):
                 continue
             if first:
                 first = False

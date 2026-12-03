@@ -1,8 +1,8 @@
 # Fuzzing fixture
 
 Scripts that configure a Technitium DNS Server instance as a fuzzing target
-through its HTTP API, check the result, and save a backup that later runs
-restore from. They use the Python standard library only (Python 3.11+).
+through its HTTP API, check the result, and optionally save a backup.
+Restoration remains disabled in CI until backup consistency is qualified. They use the Python standard library only (Python 3.11+).
 
 This fixture lives in TechnitiumLibrary. The GitHub Actions workflow builds
 this branch of the library alongside a pinned upstream DnsServer checkout,
@@ -25,6 +25,7 @@ base profile.
 | `verify.py` | Diffs settings and zone options against the profile, then queries each zone's SOA over UDP and TCP |
 | `restore.py` | Restore utility; not used by fuzzing CI until backup consistency is resolved |
 | `fuzz_dns.py` | Seeded malformed DNS packet campaign, UDP/TCP liveness oracle and JSON evidence |
+| `stateful_tcp.py` | Stateful TCP framing probes: fragmented, sequential, pipelined and incomplete messages |
 | `log_oracle.py` | Detect unexpected exception records added to server logs after provisioning; write JSON evidence and fail the job |
 | `log_exception_allowlist.json` | Known parser-rejection types and terminal stack frames permitted by the server-log oracle |
 | `network_negative_control.py` | Send a deterministic compression-loop DNS packet and verify the logged exception reaches the strict oracle |
@@ -38,7 +39,7 @@ base profile.
 | `FIXTURE_API_USER` | `wait_ready.py`, `provision.py`, `verify.py`, `restore.py` | Default `admin` |
 | `FIXTURE_API_PASSWORD_FILE` or `FIXTURE_API_PASSWORD` | `wait_ready.py`, `provision.py`, `verify.py`, `restore.py` | Admin password |
 | `FIXTURE_TSIG_SECRET` | profiles | Base64 TSIG secret for `fuzz-key` |
-| `FIXTURE_FUZZER_NET` | all profiles | Fuzzer subnet allowed to exercise the blocking path and, in the variant, UPDATE and transfer requests |
+| `FIXTURE_FUZZER_NET` | all profiles | Fuzzer subnet included only in the recursion ACL for blocked-domain testing |
 | `FIXTURE_DNS_HOST`, `FIXTURE_DNS_PORT` | `verify.py` | DNS listener for the smoke queries, default `127.0.0.1:53` |
 
 ## Profiles
@@ -66,11 +67,12 @@ python3 wait_ready.py
 python3 provision.py --profile profiles/base.toml --backup out/fixture-backup.zip
 python3 verify.py --profile profiles/base.toml
 python3 fuzz_dns.py --output out/fuzz-evidence.json --seed 20261106 --count 80
+python3 stateful_tcp.py --host 127.0.0.1 --output out/stateful-tcp-evidence.json
 ```
 
 In CI the web service listens on `127.0.0.1` inside the server container, so
 only the API-facing setup scripts run in a sidecar sharing its network
-namespace. `fuzz_dns.py` runs in a separate container on `fuzznet` without
+namespace. `fuzz_dns.py` and `stateful_tcp.py` run in a separate container on `fuzznet` without
 API credentials and reaches the server only through its DNS listener
 (see `.github/workflows/fuzz-fixture.yml`). The workflow runs on relevant pull requests and manual dispatches.
 Signed UPDATE and AXFR/IXFR variants are deferred until the campaign
@@ -80,7 +82,8 @@ Docker network. Response timeouts and disconnects are recorded rather
 than automatically classified as server defects. A valid authoritative
 SOA probe checks availability on both transports after every ten
 inputs. Evidence includes the seed, outcome counts and, on a health
-failure, the triggering packet in hexadecimal. This is a bounded
+failure after at least one test input was sent, the last input in hexadecimal.
+An initial baseline health failure has no triggering packet. This is a bounded
 resilience campaign, not coverage-guided or DNS conformance testing.
 Backup restoration remains disabled while consistency is unresolved.
 The upstream server revision is pinned for reproducibility.

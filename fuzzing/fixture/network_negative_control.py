@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import socket
 import struct
@@ -130,12 +131,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "send":
-            if args.timeout <= 0:
-                raise ValueError("Timeout must be positive")
+            if not (math.isfinite(args.timeout) and args.timeout > 0):
+                raise ValueError("Timeout must be positive and finite")
             report = send(args.host, args.port, args.timeout)
         else:
-            if args.timeout <= 0:
-                raise ValueError("Timeout must be positive")
+            if not (math.isfinite(args.timeout) and args.timeout > 0):
+                raise ValueError("Timeout must be positive and finite")
             rules = log_oracle.validate_rules(json.loads(args.allowlist.read_text()))
             report = copy_and_verify(args.container, args.baseline, rules, args.timeout)
     except (OSError, ValueError, RuntimeError, re.error, subprocess.TimeoutExpired) as error:
