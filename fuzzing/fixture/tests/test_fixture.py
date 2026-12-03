@@ -370,6 +370,13 @@ class EndToEndTests(unittest.TestCase):
             provision.apply_zone(client, bad)
         self.assertNotIn("/api/zones/delete", self.fake.calls[before:])
 
+    def test_fake_unknown_dnssec_algorithm_returns_api_error(self):
+        self.provision()
+        self.fake.zones["nsec.test"]["sign"]["curve"] = "invalid"
+        client = tdns.client_from_env()
+        with self.assertRaisesRegex(tdns.ApiError, "Unsupported signing algorithm or curve"):
+            client.call("/api/zones/dnssec/properties/get", {"zone": "nsec.test"})
+
     def test_stub_helpers_return_404(self):
         client = tdns.client_from_env()
         for endpoint in ("/api/json", "/api/ok", "/api/error"):

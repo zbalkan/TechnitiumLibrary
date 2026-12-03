@@ -104,14 +104,20 @@ class NegativeControlTests(unittest.TestCase):
                 negative.send("127.0.0.1", 53, 1)
 
     def test_nonfinite_timeout_reports_error(self):
+        rules = self.root / "valid-rules.json"
+        rules.write_text("[]")
         for value in ("nan", "inf", "-inf"):
             with self.subTest(value=value):
                 out = self.root / f"{value}.json"
-                rc = negative.main(["verify", "--baseline", str(self.baseline),
-                                    "--allowlist", str(self.root / "not-read.json"),
-                                    f"--timeout={value}", "--output", str(out)])
+                with mock.patch.object(negative.subprocess, "run") as copy:
+                    rc = negative.main(["verify", "--baseline", str(self.baseline),
+                                        "--allowlist", str(rules),
+                                        f"--timeout={value}", "--output", str(out)])
                 self.assertEqual(rc, 1)
-                self.assertEqual(json.loads(out.read_text())["status"], "error")
+                result = json.loads(out.read_text())
+                self.assertEqual(result["status"], "error")
+                self.assertIn("finite", result["reason"])
+                copy.assert_not_called()
 
     def test_control_detects_live_log_but_normal_allowlist_permits_it(self):
         self.write_log()

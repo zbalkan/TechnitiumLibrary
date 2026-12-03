@@ -178,7 +178,9 @@ class FakeTechnitium:
                       ("ECDSA", "P384"): "ECDSAP384SHA384",
                       ("EDDSA", "ED25519"): "ED25519",
                       ("EDDSA", "ED448"): "ED448"}
-        algorithm = algorithms[(sign["algorithm"], sign["curve"])]
+        algorithm = algorithms.get((sign.get("algorithm"), sign.get("curve")))
+        if algorithm is None:
+            return self._error("Unsupported signing algorithm or curve.")
         keys = [{"keyType": keytype, "algorithm": algorithm,
                  "rolloverDays": int(sign.get("zskRolloverDays", "30")) if keytype == "ZoneSigningKey" else 0}
                 for keytype in ("KeySigningKey", "ZoneSigningKey")]

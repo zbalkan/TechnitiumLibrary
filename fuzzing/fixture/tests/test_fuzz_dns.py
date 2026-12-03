@@ -176,17 +176,20 @@ class StatefulTcpTests(unittest.TestCase):
             server.wrong_id = False
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            port = server.server_address[1]
-            for mode, expected in (("fragmented", "response"),
-                                   ("sequential", "second-response"),
-                                   ("pipelined", "second-response")):
-                with self.subTest(mode=mode):
-                    self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, mode, 2, query),
-                                     expected)
-            server.wrong_id = True
-            self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, "fragmented", 2, query),
-                             "unexpected-id")
-            server.shutdown()
+            try:
+                port = server.server_address[1]
+                for mode, expected in (("fragmented", "response"),
+                                       ("sequential", "second-response"),
+                                       ("pipelined", "second-response")):
+                    with self.subTest(mode=mode):
+                        self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, mode, 2, query),
+                                         expected)
+                server.wrong_id = True
+                self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, "fragmented", 2, query),
+                                 "unexpected-id")
+            finally:
+                server.shutdown()
+                thread.join(timeout=2)
 
     def test_nonfinite_timeout_rejected(self):
         import stateful_tcp
