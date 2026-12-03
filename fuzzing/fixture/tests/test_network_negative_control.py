@@ -132,7 +132,7 @@ class NegativeControlTests(unittest.TestCase):
             return process
 
         with (mock.patch.object(negative.time, "monotonic",
-                                side_effect=[100.0, 100.0, 100.5, 102.0]),
+                                side_effect=[100.0, 100.0, 100.5, 101.0, 102.0]),
               mock.patch.object(negative.subprocess, "run", side_effect=copy),
               mock.patch.object(negative.time, "sleep"),
               mock.patch.object(negative, "evaluate", return_value={
