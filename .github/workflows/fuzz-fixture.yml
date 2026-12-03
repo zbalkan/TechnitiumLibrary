@@ -38,7 +38,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           repository: TechnitiumSoftware/DnsServer
-          ref: c11fec68b7d64b728d74028b754c94f2ef9b36b1
+          ref: 882d72a28cacd1eb5703c890c2abe1547b9d01f2
           path: DnsServer
           persist-credentials: false
 
