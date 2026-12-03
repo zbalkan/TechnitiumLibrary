@@ -91,16 +91,16 @@ class LogOracleTests(unittest.TestCase):
         self.assertFalse(log_oracle._has_inner_delimiter(
             "long description Error: ordinary detail", 17))
         self.assertTrue(log_oracle._has_inner_delimiter(
-            " ---> \\tSystem.NullReferenceException: inner",
-            len(" ---> \\t")))
+            " ---> \tSystem.NullReferenceException: inner",
+            len(" ---> \t")))
 
     def test_large_same_line_nested_exception_classification(self):
         details = "ordinary message; Error: explanatory detail; " * 3000
         self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: "
-                   + details + " ---> System.NullReferenceException: inner\\n"
-                   "   at Inner.Throw()\\n"
-                   "   --- End of inner exception stack trace ---\\n"
-                   "   at " + PARSER_FRAME + "\\n")
+                   + details + " ---> System.NullReferenceException: inner\n"
+                   "   at Inner.Throw()\n"
+                   "   --- End of inner exception stack trace ---\n"
+                   "   at " + PARSER_FRAME + "\n")
         result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
         self.assertEqual([finding["type"] for finding in result["exceptions"]],
                          ["TechnitiumLibrary.Net.Dns.DnsClientException",

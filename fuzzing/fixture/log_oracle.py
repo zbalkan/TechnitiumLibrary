@@ -91,7 +91,7 @@ INNER_END = re.compile(r"^\s*--- End of inner exception stack trace ---\s*$")
 def _has_inner_delimiter(line: str, position: int) -> bool:
     """Check preceding '--->' without copying a potentially long line prefix."""
     index = position - 1
-    while index >= 0 and line[index] in " \\t":
+    while index >= 0 and line[index] in " \t":
         index -= 1
     return index >= 3 and line[index - 3:index + 1] == "--->"
 
