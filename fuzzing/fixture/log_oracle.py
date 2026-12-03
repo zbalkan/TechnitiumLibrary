@@ -88,6 +88,14 @@ def classify(kind: str, message: str, frames: list[str], rules: list[dict]) -> d
 INNER_END = re.compile(r"^\s*--- End of inner exception stack trace ---\s*$")
 
 
+def _has_inner_delimiter(line: str, position: int) -> bool:
+    """Check preceding '--->' without copying a potentially long line prefix."""
+    index = position - 1
+    while index >= 0 and line[index] in " \\t":
+        index -= 1
+    return index >= 3 and line[index - 3:index + 1] == "--->"
+
+
 def _exception_headers(record: list[str]):
     """Recognize top-level headers and only explicitly delimited inner headers."""
     for index, line in enumerate(record):
@@ -98,7 +106,7 @@ def _exception_headers(record: list[str]):
             if first:
                 first = False
                 yield index, match
-            elif line[:match.start()].rstrip().endswith("--->"):
+            elif _has_inner_delimiter(line, match.start()):
                 yield index, match
 
 
@@ -118,7 +126,7 @@ def _assign_stack_frames(record: list[str], headers: list[tuple], findings: list
     stack: list[int] = []
     by_line: dict[int, list[tuple[int, bool]]] = {}
     for position, (index, match) in enumerate(headers):
-        nested = record[index][:match.start()].rstrip().endswith("--->")
+        nested = _has_inner_delimiter(record[index], match.start())
         by_line.setdefault(index, []).append((position, nested))
 
     for index, line in enumerate(record):

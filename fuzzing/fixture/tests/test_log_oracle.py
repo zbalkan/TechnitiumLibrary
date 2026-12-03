@@ -75,6 +75,39 @@ class LogOracleTests(unittest.TestCase):
             ["System.Exception", "Exception"],
         )
 
+    def test_inner_delimiter_handles_long_prefixes_and_whitespace(self):
+        long_message = "detail " * 30000
+        line = (PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: "
+                + long_message
+                + " --->   System.NullReferenceException: broken")
+        headers = list(log_oracle._exception_headers([line]))
+        self.assertEqual([match.group(1) for _, match in headers],
+                         ["TechnitiumLibrary.Net.Dns.DnsClientException",
+                          "System.NullReferenceException"])
+        self.assertTrue(log_oracle._has_inner_delimiter(
+            line, headers[1][1].start()))
+        self.assertFalse(log_oracle._has_inner_delimiter(
+            line, headers[0][1].start()))
+        self.assertFalse(log_oracle._has_inner_delimiter(
+            "long description Error: ordinary detail", 17))
+        self.assertTrue(log_oracle._has_inner_delimiter(
+            " ---> \\tSystem.NullReferenceException: inner",
+            len(" ---> \\t")))
+
+    def test_large_same_line_nested_exception_classification(self):
+        details = "ordinary message; Error: explanatory detail; " * 3000
+        self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: "
+                   + details + " ---> System.NullReferenceException: inner\\n"
+                   "   at Inner.Throw()\\n"
+                   "   --- End of inner exception stack trace ---\\n"
+                   "   at " + PARSER_FRAME + "\\n")
+        result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
+        self.assertEqual([finding["type"] for finding in result["exceptions"]],
+                         ["TechnitiumLibrary.Net.Dns.DnsClientException",
+                          "System.NullReferenceException"])
+        self.assertEqual([finding["allowed"] for finding in result["exceptions"]],
+                         [True, False])
+
     def test_catches_bare_exception_and_system_exception(self):
         self.write(PREFIX + "Exception: boom\n   at Foo.Bar()\n" +
                    PREFIX + "System.Exception: boom\n   at Foo.Bar()\n")
