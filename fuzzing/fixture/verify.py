@@ -37,46 +37,61 @@ SIGNING_ALGORITHMS = {
 }
 
 
+def _expected_dnssec_algorithm(sign: dict, scope: str) -> str:
+    algorithm = SIGNING_ALGORITHMS.get((sign["algorithm"], sign["curve"]))
+    if algorithm is None:
+        raise tdns.FixtureError(f"{scope}: unsupported signing algorithm or curve")
+    return algorithm
+
+
+def _check_signing_keys(properties: dict, sign: dict, scope: str) -> list[str]:
+    keys = properties.get("dnssecPrivateKeys")
+    if not isinstance(keys, list) or not keys:
+        return [f"{scope}: no signing keys reported"]
+
+    expected_algorithm = _expected_dnssec_algorithm(sign, scope)
+    problems = []
+    for key in keys:
+        if key.get("algorithm") != expected_algorithm:
+            problems.append(f"{scope}: signing key algorithm differs")
+        if (key.get("keyType") == "ZoneSigningKey"
+                and key.get("rolloverDays") != sign["zskRolloverDays"]):
+            problems.append(f"{scope}: ZSK rollover differs")
+    for key_type, label in (("ZoneSigningKey", "ZSK"),
+                            ("KeySigningKey", "KSK")):
+        if not any(key.get("keyType") == key_type for key in keys):
+            problems.append(f"{scope}: no {label} reported")
+    return problems
+
+
+def _check_nsec3_parameters(client: tdns.Client, zone: tdns.Zone, scope: str) -> list[str]:
+    response = client.call("/api/zones/records/get",
+                           {"domain": zone.name, "zone": zone.name})["response"]
+    params = [entry.get("rData", {}) for entry in response.get("records", [])
+              if entry.get("type") == "NSEC3PARAM"
+              and entry.get("name", "").lower() == zone.name.lower()]
+    if len(params) != 1:
+        return [f"{scope}: expected one apex NSEC3PARAM record"]
+
+    record = params[0]
+    problems = []
+    if record.get("iterations") != zone.sign["iterations"]:
+        problems.append(f"{scope}: NSEC3 iterations differ")
+    salt = record.get("salt")
+    if not isinstance(salt, str) or len(salt) != zone.sign["saltLength"] * 2:
+        problems.append(f"{scope}: NSEC3 salt length differs")
+    return problems
+
+
 def check_dnssec(client: tdns.Client, zone: tdns.Zone) -> list[str]:
     """Compare DNSSEC properties and NSEC3PARAM values to the profile."""
     scope = f"zone {zone.name} dnssec"
     properties = client.call("/api/zones/dnssec/properties/get",
                              {"zone": zone.name})["response"]
     problems = tdns.diff({"dnsKeyTtl": zone.sign["dnsKeyTtl"]}, properties, scope)
-    algorithm = SIGNING_ALGORITHMS.get((zone.sign["algorithm"], zone.sign["curve"]))
-    if algorithm is None:
-        raise tdns.FixtureError(f"{scope}: unsupported signing algorithm or curve")
-    keys = properties.get("dnssecPrivateKeys")
-    if not isinstance(keys, list) or not keys:
-        problems.append(f"{scope}: no signing keys reported")
-    else:
-        for key in keys:
-            if key.get("algorithm") != algorithm:
-                problems.append(f"{scope}: signing key algorithm differs")
-            if key.get("keyType") == "ZoneSigningKey":
-                if key.get("rolloverDays") != zone.sign["zskRolloverDays"]:
-                    problems.append(f"{scope}: ZSK rollover differs")
-        if not any(key.get("keyType") == "ZoneSigningKey" for key in keys):
-            problems.append(f"{scope}: no ZSK reported")
-        if not any(key.get("keyType") == "KeySigningKey" for key in keys):
-            problems.append(f"{scope}: no KSK reported")
-
+    problems.extend(_check_signing_keys(properties, zone.sign, scope))
     if zone.sign.get("nxProof", "NSEC") == "NSEC3":
-        response = client.call("/api/zones/records/get",
-                               {"domain": zone.name, "zone": zone.name})["response"]
-        params = [entry.get("rData", {}) for entry in response.get("records", [])
-                  if entry.get("type") == "NSEC3PARAM"
-                  and entry.get("name", "").lower() == zone.name.lower()]
-        if len(params) != 1:
-            problems.append(f"{scope}: expected one apex NSEC3PARAM record")
-        else:
-            record = params[0]
-            if record.get("iterations") != zone.sign["iterations"]:
-                problems.append(f"{scope}: NSEC3 iterations differ")
-            salt = record.get("salt")
-            if (not isinstance(salt, str)
-                    or len(salt) != zone.sign["saltLength"] * 2):
-                problems.append(f"{scope}: NSEC3 salt length differs")
+        problems.extend(_check_nsec3_parameters(client, zone, scope))
     return problems
 
 
