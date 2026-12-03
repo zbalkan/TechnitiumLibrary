@@ -45,11 +45,10 @@ def _expected_dnssec_algorithm(sign: dict, scope: str) -> str:
 
 
 def _check_signing_keys(properties: dict, sign: dict, scope: str) -> list[str]:
+    expected_algorithm = _expected_dnssec_algorithm(sign, scope)
     keys = properties.get("dnssecPrivateKeys")
     if not isinstance(keys, list) or not keys:
         return [f"{scope}: no signing keys reported"]
-
-    expected_algorithm = _expected_dnssec_algorithm(sign, scope)
     problems = []
     for key in keys:
         if key.get("algorithm") != expected_algorithm:
