@@ -109,7 +109,7 @@ class NegativeControlTests(unittest.TestCase):
                 out = self.root / f"{value}.json"
                 rc = negative.main(["verify", "--baseline", str(self.baseline),
                                     "--allowlist", str(self.root / "not-read.json"),
-                                    "--timeout", value, "--output", str(out)])
+                                    f"--timeout={value}", "--output", str(out)])
                 self.assertEqual(rc, 1)
                 self.assertEqual(json.loads(out.read_text())["status"], "error")
 
