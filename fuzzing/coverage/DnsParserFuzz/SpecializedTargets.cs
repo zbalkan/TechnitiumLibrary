@@ -48,20 +48,32 @@ internal static class SpecializedTargets
     private static void ParseName(byte[] payload)
     {
         using MemoryStream input = new(payload, writable: false);
+        string name;
         try
         {
-            string name = DnsDatagram.DeserializeDomainName(input);
-            if (name.Length > 255)
-                throw new InvalidOperationException("Name parser returned a name longer than 255 characters.");
+            name = DnsDatagram.DeserializeDomainName(input);
         }
         catch (DnsClientException)
         {
             // Malformed labels and cyclic compression are rejected.
+            return;
         }
         catch (EndOfStreamException)
         {
             // Truncated name is rejected.
+            return;
         }
+
+        AssertNameWireLength(name);
+    }
+
+    internal static void AssertNameWireLength(string name)
+    {
+        // Escaped presentation octets (such as literal periods) do not
+        // increase DNS wire length. Use the library's encoded-length contract,
+        // rather than checking the length of the presentation string.
+        if (DnsDatagram.GetSerializeDomainNameLength(name) > 255)
+            throw new InvalidOperationException("Decoded DNS name exceeds 255 encoded octets.");
     }
 
     private static void ParseRecord(byte[] bytes, ushort[] types)
@@ -78,18 +90,21 @@ internal static class SpecializedTargets
     private static void ParseSerialization(byte[] bytes)
     {
         using MemoryStream input = new(bytes, writable: false);
+        DnsDatagram parsed;
         try
         {
-            DnsDatagram parsed = DnsDatagram.ReadFrom(input);
-            if (parsed.ParsingException is null)
-            {
-                SemanticOracle.AssertWireHeaderMatches(parsed, input);
-                SemanticOracle.AssertRoundTrip(parsed);
-            }
+            parsed = DnsDatagram.ReadFrom(input);
         }
         catch (EndOfStreamException)
         {
-            // Incomplete wire header.
+            // Incomplete wire header only; serialization failures must escape.
+            return;
+        }
+
+        if (parsed.ParsingException is null)
+        {
+            SemanticOracle.AssertWireHeaderMatches(parsed, input);
+            SemanticOracle.AssertRoundTrip(parsed);
         }
     }
 

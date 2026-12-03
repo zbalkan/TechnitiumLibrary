@@ -9,7 +9,7 @@ if (TryHandleFuzzCommand(args) || TryHandleUtilityCommand(args))
 
 if (args.Length != 0)
 {
-    await Console.Error.WriteLineAsync("Usage: DnsParserFuzz [--test-resource-bounds | --benchmark target file iterations | --inspect file | --target name | --replay-target name file | --replay file | --test-oracle | --verify-seeds directory]");
+    await Console.Error.WriteLineAsync("Usage: DnsParserFuzz [--test-escaped-name | --test-resource-bounds | --benchmark target file iterations | --inspect file | --target name | --replay-target name file | --replay file | --test-oracle | --verify-seeds directory]");
     Environment.ExitCode = 2;
     return;
 }
@@ -49,6 +49,12 @@ static bool TryHandleUtilityCommand(string[] arguments)
     if (arguments.Length == 1 && arguments[0] == "--test-oracle")
     {
         TestOracle();
+        return true;
+    }
+
+    if (arguments.Length == 1 && arguments[0] == "--test-escaped-name")
+    {
+        TestEscapedName();
         return true;
     }
 
@@ -179,19 +185,21 @@ static void Parse(Stream input)
 
 static void ParseDatagram(Func<DnsDatagram> reader, Stream? wire = null)
 {
+    DnsDatagram datagram;
     try
     {
-        DnsDatagram datagram = reader();
-        // ReadFrom deliberately catches RR/EDNS parsing errors and returns
-        // them in ParsingException. A rejected message is a normal outcome;
-        // rethrowing that stored error invents a crash absent in production.
-        if (wire is not null && datagram.ParsingException is null)
-            SemanticOracle.AssertWireHeaderMatches(datagram, wire);
+        datagram = reader();
     }
     catch (EndOfStreamException)
     {
-        // Truncated DNS headers fail before ReadFrom's RR parsing catch block.
+        // Only a truncated-header failure from ReadFrom is expected here.
+        return;
     }
+
+    // ReadFrom stores RR/EDNS errors in ParsingException; do not rethrow them.
+    // Oracle failures must propagate, including EndOfStreamException.
+    if (wire is not null && datagram.ParsingException is null)
+        SemanticOracle.AssertWireHeaderMatches(datagram, wire);
 }
 
 static void TestOracle()
@@ -254,18 +262,91 @@ static void TestOracle()
     using (MemoryStream truncated = new([0x12, 0x34, 0x01]))
         Parse(truncated);
 
-    // A genuine escaping parser defect must not be swallowed by the oracle.
+    // A genuine escaping parser defect must not be swallowed.
+    bool escapingDetected = false;
     try
     {
         ParseDatagram(() => throw new InvalidOperationException("synthetic unhandled failure"));
     }
     catch (InvalidOperationException)
     {
-        Console.WriteLine("Parser oracle regression tests passed.");
-        return;
+        escapingDetected = true;
+    }
+    if (!escapingDetected)
+        throw new InvalidOperationException("Parser oracle hid an escaping exception.");
+
+    // A short wire supplied *after* a successful parse is an oracle failure,
+    // not the expected truncated-header rejection from ReadFrom.
+    using (MemoryStream shortOracleWire = new([0x12, 0x34, 0x01]))
+    {
+        bool oracleEndOfStreamDetected = false;
+        try
+        {
+            ParseDatagram(
+                () => DnsDatagram.ReadFrom(new MemoryStream(query, writable: false)),
+                shortOracleWire);
+        }
+        catch (EndOfStreamException)
+        {
+            oracleEndOfStreamDetected = true;
+        }
+        if (!oracleEndOfStreamDetected)
+            throw new InvalidOperationException("Parser oracle hid post-parse EndOfStreamException.");
     }
 
-    throw new InvalidOperationException("Parser oracle hid an escaping exception.");
+    // 254 presentation characters can require 256 encoded octets.
+    string oversizedName = string.Join(".", new[]
+    {
+        new string('a', 63), new string('b', 63),
+        new string('c', 63), new string('d', 62)
+    });
+    bool oversizedRejected = false;
+    try
+    {
+        SpecializedTargets.AssertNameWireLength(oversizedName);
+    }
+    catch (InvalidOperationException)
+    {
+        oversizedRejected = true;
+    }
+    if (!oversizedRejected)
+        throw new InvalidOperationException("Name oracle missed the 256-octet encoded name.");
+
+    using (MemoryStream validMax = BuildMaximumPeriodName())
+    {
+        string decoded = DnsDatagram.DeserializeDomainName(validMax);
+        SpecializedTargets.AssertNameWireLength(decoded);
+    }
+
+    Console.WriteLine("Parser oracle regression tests passed.");
+}
+
+static MemoryStream BuildMaximumPeriodName()
+{
+    MemoryStream wire = new();
+    foreach (int count in new[] { 63, 63, 63, 61 })
+    {
+        wire.WriteByte((byte)count);
+        for (int i = 0; i < count; i++)
+            wire.WriteByte((byte)'.');
+    }
+    wire.WriteByte(0);
+    if (wire.Length != 255)
+        throw new InvalidOperationException("Invalid 255-octet name test fixture.");
+    wire.Position = 0;
+    return wire;
+}
+
+static void TestEscapedName()
+{
+    // PR #73 expands each literal '.' octet into a reversible two-character
+    // presentation escape. That does not increase encoded DNS wire length.
+    using MemoryStream wire = BuildMaximumPeriodName();
+    string decoded = DnsDatagram.DeserializeDomainName(wire);
+    if (decoded.Length != 503)
+        throw new InvalidOperationException($"Expected 503 escaped presentation characters; got {decoded.Length}.");
+    SpecializedTargets.AssertNameWireLength(decoded);
+    Console.WriteLine("Maximum-length escaped DNS name accepted.");
 }
 
 static void VerifySeeds(string directory)

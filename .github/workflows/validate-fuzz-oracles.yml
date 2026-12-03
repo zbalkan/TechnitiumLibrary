@@ -1,0 +1,47 @@
+name: Validate fuzz oracle wire length and exception boundaries
+
+on:
+  push:
+    branches:
+      - fix/fuzz-oracle-wire-length-exception-boundaries
+    paths:
+      - "fuzzing/coverage/DnsParserFuzz/**"
+      - ".github/workflows/validate-fuzz-oracles.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: validation
+          persist-credentials: false
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
+        with:
+          dotnet-version: "10.0.x"
+      - name: Test existing corpus infrastructure
+        working-directory: validation
+        run: python3 -m unittest discover -s fuzzing/coverage/tests -v
+      - name: Build and verify harness on its current base library
+        run: |
+          dotnet publish validation/fuzzing/coverage/DnsParserFuzz/DnsParserFuzz.csproj -c Release -o "${RUNNER_TEMP}/baseline-oracle"
+          dotnet "${RUNNER_TEMP}/baseline-oracle/DnsParserFuzz.dll" --test-oracle
+          dotnet "${RUNNER_TEMP}/baseline-oracle/DnsParserFuzz.dll" --test-resource-bounds
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zbalkan/TechnitiumLibrary
+          ref: c1b78c53d458e7fd5be301eb8557887c3c2a1b9a
+          path: pr73
+          persist-credentials: false
+      - name: Build corrected-name library with revised test harness
+        run: |
+          mkdir -p pr73/fuzzing/coverage
+          cp -a validation/fuzzing/coverage/DnsParserFuzz pr73/fuzzing/coverage/
+          dotnet publish pr73/fuzzing/coverage/DnsParserFuzz/DnsParserFuzz.csproj -c Release -o "${RUNNER_TEMP}/pr73-oracle"
+          dotnet "${RUNNER_TEMP}/pr73-oracle/DnsParserFuzz.dll" --test-oracle
+          dotnet "${RUNNER_TEMP}/pr73-oracle/DnsParserFuzz.dll" --test-escaped-name
