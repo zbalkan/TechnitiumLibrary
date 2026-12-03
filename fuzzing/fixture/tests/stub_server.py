@@ -164,7 +164,37 @@ class FakeTechnitium:
         if zone is None:
             return self._error("No such zone was found.")
         zone["dnssecStatus"] = NX_STATUS[params.get("nxProof", "NSEC")]
+        zone["sign"] = dict(params)
         return self._ok()
+
+    def _zones_dnssec_properties_get(self, params, _body, _ct):
+        zone = self.zones.get(params["zone"])
+        if zone is None:
+            return self._error("No such zone was found.")
+        sign = zone.get("sign")
+        if sign is None:
+            return self._error("Zone is unsigned.")
+        algorithms = {("ECDSA", "P256"): "ECDSAP256SHA256",
+                      ("ECDSA", "P384"): "ECDSAP384SHA384",
+                      ("EDDSA", "ED25519"): "ED25519",
+                      ("EDDSA", "ED448"): "ED448"}
+        algorithm = algorithms[(sign["algorithm"], sign["curve"])]
+        keys = [{"keyType": keytype, "algorithm": algorithm,
+                 "rolloverDays": int(sign.get("zskRolloverDays", "30")) if keytype == "ZoneSigningKey" else 0}
+                for keytype in ("KeySigningKey", "ZoneSigningKey")]
+        return self._ok({"dnsKeyTtl": int(sign["dnsKeyTtl"]), "dnssecPrivateKeys": keys})
+
+    def _zones_records_get(self, params, _body, _ct):
+        zone = self.zones.get(params["zone"])
+        if zone is None:
+            return self._error("No such zone was found.")
+        sign = zone.get("sign")
+        records = []
+        if sign and sign.get("nxProof") == "NSEC3":
+            records.append({"name": params["zone"], "type": "NSEC3PARAM",
+                            "rData": {"iterations": int(sign.get("iterations", 0)),
+                                      "salt": "ab" * int(sign.get("saltLength", 0))}})
+        return self._ok({"records": records})
 
     def _zones_options_get(self, params, _body, _ct):
         zone = self.zones.get(params["zone"])
@@ -192,6 +222,10 @@ class FakeTechnitium:
 
     def _blocked_add(self, params, _body, _ct):
         self.blocked.add(params["domain"])
+        return self._ok()
+
+    def _blocked_flush(self, _params, _body, _ct):
+        self.blocked.clear()
         return self._ok()
 
 

@@ -145,7 +145,7 @@ class DiffTests(unittest.TestCase):
 
     def test_changed_value_is_reported_with_both_sides(self):
         problems = tdns.diff({"recursion": "Deny"}, {"recursion": "Allow"}, "settings")
-        self.assertEqual(problems, ["settings.recursion: expected 'Deny', server has 'Allow'"])
+        self.assertEqual(problems, ["settings.recursion: values differ"])
 
     def test_key_absent_from_server_is_reported(self):
         problems = tdns.diff({"proxyType": "None"}, {}, "settings")
@@ -188,6 +188,23 @@ class DnsQueryTests(unittest.TestCase):
                     / "fuzz-fixture.yml").read_text(encoding="utf-8")
         self.assertIn('docker network create --internal --subnet "${FUZZ_SUBNET}" fuzznet',
                       workflow)
+
+
+    def test_diff_redacts_sensitive_values(self):
+        problems = tdns.diff({"tsigKeys": ["secret"]},
+                             {"tsigKeys": ["different"]}, "settings")
+        self.assertEqual(problems, ["settings.tsigKeys: values differ"])
+
+    def test_rejects_bad_query_names(self):
+        for name in ("x" * 64 + ".test", ("x" * 63 + ".") * 4 + "x",
+                     "dot..test", "tést.test"):
+            with self.subTest(name=name), self.assertRaises(tdns.FixtureError):
+                tdns.build_query(name, 1, 123)
+
+    def test_rejects_256_byte_label_sequence(self):
+        wire = (b"\x3f" + b"a" * 63) * 4 + b"\x00"
+        with self.assertRaises(tdns.FixtureError):
+            tdns._skip_name(wire, 0)
 
 
 class EndToEndTests(unittest.TestCase):
@@ -256,6 +273,11 @@ class EndToEndTests(unittest.TestCase):
         self.provision()
         code, _, err = self.provision()
         self.assertEqual(code, 0, err)
+        for name in ("plain.test", "nsec.test", "nsec3.test", "2.0.192.in-addr.arpa"):
+            self.assertIn(name, self.fake.zones)
+            self.assertTrue(self.fake.zones[name]["records"])
+        self.assertEqual(self.fake.calls.count("/api/zones/delete"), 4)
+        self.assertEqual(self.fake.calls.count("/api/zones/create"), 8)
 
     def test_error_status_in_http_200_fails_provisioning(self):
         # The API reports errors in the JSON body, not the HTTP status.
@@ -275,7 +297,7 @@ class EndToEndTests(unittest.TestCase):
         self.fake.settings["recursion"] = "Allow"
         code, _, err = run_cli(verify.main, ["--profile", str(BASE)])
         self.assertEqual(code, 1)
-        self.assertIn("settings.recursion: expected 'UseSpecifiedNetworkACL', server has 'Allow'", err)
+        self.assertIn("settings.recursion: values differ", err)
 
     def test_zone_option_drift_fails_verification(self):
         self.provision()
@@ -302,10 +324,59 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn("dns udp nsec3.test SOA: rcode=5", err)
         self.assertIn("dns tcp nsec3.test SOA: rcode=5", err)
 
-    def test_backup_is_written_and_restorable(self):
+    def test_signing_properties_detect_drift(self):
+        self.provision()
+        self.fake.zones["nsec.test"]["sign"]["curve"] = "P384"
+        code, _, err = run_cli(verify.main, ["--profile", str(BASE)])
+        self.assertEqual(code, 1)
+        self.assertIn("signing key algorithm differs", err)
+        self.fake.zones["nsec.test"]["sign"]["curve"] = "P256"
+        self.fake.zones["nsec3.test"]["sign"]["iterations"] = "4"
+        code, _, err = run_cli(verify.main, ["--profile", str(BASE)])
+        self.assertEqual(code, 1)
+        self.assertIn("NSEC3 iterations differ", err)
+
+    def test_overlapping_blocked_domain_is_reported(self):
+        self.provision()
+        with mock.patch.dict(os.environ, FIXTURE_ENV):
+            profile = tdns.load_profile(BASE)
+        profile.blocked.append("nested.plain.test")
+        problems = verify.check_dns(profile, "127.0.0.1", self.dns_port)
+        self.assertTrue(any("overlaps authoritative" in p for p in problems))
+
+    def test_reprovision_flushes_stale_blocked_entries(self):
+        self.fake.blocked.add("stale.example")
+        code, _, err = self.provision()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.fake.blocked, {"ads.fuzz.test", "blocked.fuzz.test"})
+        self.assertIn("/api/blocked/flush", self.fake.calls)
+
+    def test_invalid_zone_input_does_not_delete_zone(self):
+        self.provision()
+        client = tdns.client_from_env()
+        bad = tdns.Zone("plain.test", "Primary", Path(self.tmp.name) / "missing", None, {})
+        before = len(self.fake.calls)
+        with self.assertRaises(FileNotFoundError):
+            provision.apply_zone(client, bad)
+        self.assertNotIn("/api/zones/delete", self.fake.calls[before:])
+
+    def test_stub_helpers_return_404(self):
+        client = tdns.client_from_env()
+        for endpoint in ("/api/json", "/api/ok", "/api/error"):
+            with self.subTest(endpoint=endpoint):
+                with self.assertRaisesRegex(tdns.ApiError, "HTTP 404"):
+                    client.call(endpoint)
+
+    def test_backup_restore_request_mechanics_only(self):
         self.provision()
         self.assertTrue(self.backup.read_bytes().startswith(b"PK"))
+        # This fake validates API mechanics only, not real backup consistency.
         code, _, err = run_cli(restore.main, ["--backup", str(self.backup), "--flush-cache"])
+        self.assertEqual(code, 1)
+        self.assertIn("--delete-existing-files", err)
+        self.assertEqual(self.fake.restored, [])
+        code, _, err = run_cli(restore.main, ["--backup", str(self.backup),
+                                             "--flush-cache", "--delete-existing-files"])
         self.assertEqual(code, 0, err)
         self.assertEqual(self.fake.restored, [self.backup.read_bytes()])
         self.assertEqual(self.fake.calls[-1], "/api/cache/flush")
