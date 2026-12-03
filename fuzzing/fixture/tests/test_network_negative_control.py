@@ -94,6 +94,25 @@ class NegativeControlTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "response invalid"):
                 negative.send("127.0.0.1", 53, 1)
 
+    def test_send_rejects_mismatched_transaction_id(self):
+        packet = negative.control_packet()
+        txid = struct.unpack_from("!H", packet)[0]
+        with mock.patch.object(negative.socket, "socket") as socket_factory:
+            sock = socket_factory.return_value.__enter__.return_value
+            sock.recvfrom.return_value = (struct.pack("!HHHHHH", txid ^ 1, 0x8001, 1, 0, 0, 0), None)
+            with self.assertRaisesRegex(ValueError, "response invalid"):
+                negative.send("127.0.0.1", 53, 1)
+
+    def test_nonfinite_timeout_reports_error(self):
+        for value in ("nan", "inf", "-inf"):
+            with self.subTest(value=value):
+                out = self.root / f"{value}.json"
+                rc = negative.main(["verify", "--baseline", str(self.baseline),
+                                    "--allowlist", str(self.root / "not-read.json"),
+                                    "--timeout", value, "--output", str(out)])
+                self.assertEqual(rc, 1)
+                self.assertEqual(json.loads(out.read_text())["status"], "error")
+
     def test_control_detects_live_log_but_normal_allowlist_permits_it(self):
         self.write_log()
         report = negative.evaluate(self.logs, self.baseline, self.rules)

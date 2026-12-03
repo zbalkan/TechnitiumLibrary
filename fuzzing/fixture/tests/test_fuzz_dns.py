@@ -1,6 +1,10 @@
 """DNS fuzzing corpus and failure-oracle regression tests."""
 import hashlib
 import json
+import math
+import socket
+import socketserver
+import threading
 import struct
 import tempfile
 import unittest
@@ -55,9 +59,9 @@ class CampaignTests(unittest.TestCase):
              mock.patch.object(fuzz_dns, "send", return_value="timeout"):
             report = fuzz_dns.run("127.0.0.1", 53, 1, 4, 10, 0.01)
         self.assertEqual(report["failure"]["phase"], "final")
-        self.assertEqual(report["failure"]["case"], "oversized-label")
+        self.assertEqual(report["failure"]["case"], "out-of-range-pointer")
         self.assertEqual(report["failure"]["packet_hex"],
-                         dict(fuzz_dns.corpus(1, 4))["oversized-label"].hex())
+                         dict(fuzz_dns.corpus(1, 4))["out-of-range-pointer"].hex())
 
     def test_socket_failures_are_attempts_not_packets(self):
         with mock.patch.object(fuzz_dns, "probe", return_value=None), \
@@ -138,3 +142,57 @@ class StatefulTcpTests(unittest.TestCase):
                 self.assertEqual(report["failure"]["phase"], scenario)
                 self.assertEqual(report["failure"]["scenario"], scenario)
                 self.assertEqual(report["failure"]["reason"], "second-closed")
+
+    def test_real_tcp_framing_modes_and_unexpected_id(self):
+        query = tdns.build_query("plain.test", tdns.QTYPE_SOA, 0x1234)
+
+        class Handler(socketserver.BaseRequestHandler):
+            def read_exact(self, size):
+                data = bytearray()
+                while len(data) < size:
+                    segment = self.request.recv(size - len(data))
+                    if not segment:
+                        return None
+                    data.extend(segment)
+                return bytes(data)
+
+            def handle(self):
+                for _ in range(2):
+                    prefix = self.read_exact(2)
+                    if prefix is None:
+                        return
+                    size = struct.unpack("!H", prefix)[0]
+                    if self.read_exact(size) is None:
+                        return
+                    answer_id = 0x9999 if self.server.wrong_id else 0x1234
+                    response = struct.pack("!HHHHHH", answer_id, 0x8000, 0, 0, 0, 0)
+                    self.request.sendall(stateful_tcp.frame(response))
+
+        class Server(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+
+        import stateful_tcp
+        with Server(("127.0.0.1", 0), Handler) as server:
+            server.wrong_id = False
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            port = server.server_address[1]
+            for mode, expected in (("fragmented", "response"),
+                                   ("sequential", "second-response"),
+                                   ("pipelined", "second-response")):
+                with self.subTest(mode=mode):
+                    self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, mode, 2, query),
+                                     expected)
+            server.wrong_id = True
+            self.assertEqual(stateful_tcp._exercise("127.0.0.1", port, "fragmented", 2, query),
+                             "unexpected-id")
+            server.shutdown()
+
+    def test_nonfinite_timeout_rejected(self):
+        import stateful_tcp
+        for timeout in (math.inf, -math.inf, math.nan):
+            with self.subTest(timeout=timeout):
+                with self.assertRaises(ValueError):
+                    stateful_tcp.run("127.0.0.1", 53, timeout)
+                with self.assertRaises(ValueError):
+                    fuzz_dns.run("127.0.0.1", 53, 1, 1, 1, timeout)

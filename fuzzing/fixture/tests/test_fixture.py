@@ -119,6 +119,16 @@ class ProfileTests(unittest.TestCase):
 
 
 class ReadinessTests(unittest.TestCase):
+    def test_http_protocol_error_is_retried(self):
+        import http.client
+        with mock.patch.object(tdns, "client_from_env",
+                               side_effect=http.client.BadStatusLine("bad")) as attempt:
+            code, _, err = run_cli(wait_ready.main,
+                                   ["--timeout", "0.02", "--interval", "0.01"])
+        self.assertEqual(code, 1)
+        self.assertIn("bad", err)
+        self.assertGreater(attempt.call_count, 0)
+
     def test_negative_interval_is_rejected(self):
         with self.assertRaises(SystemExit):
             wait_ready.main(["--interval", "-1"])

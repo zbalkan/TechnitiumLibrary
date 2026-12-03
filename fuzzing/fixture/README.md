@@ -86,6 +86,8 @@ failure after at least one test input was sent, the last input in hexadecimal.
 An initial baseline health failure has no triggering packet. This is a bounded
 resilience campaign, not coverage-guided or DNS conformance testing.
 Backup restoration remains disabled while consistency is unresolved.
+Manual restoration requires the explicit `--delete-existing-files` flag because
+it replaces existing zone data; `--flush-cache` additionally clears cache state.
 The upstream server revision is pinned for reproducibility.
 
 ## Server exception oracle (Phase 1.1)

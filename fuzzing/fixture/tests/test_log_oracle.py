@@ -1,5 +1,6 @@
 """Regression tests for the server log exception oracle."""
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,6 +108,12 @@ class LogOracleTests(unittest.TestCase):
                           "System.NullReferenceException"])
         self.assertEqual([finding["allowed"] for finding in result["exceptions"]],
                          [True, False])
+
+    def test_plain_error_log_label_does_not_count_as_exception(self):
+        self.write(PREFIX + "Error: expected startup warning\n")
+        result = log_oracle.scan(self.logs, self.baseline, [])
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["exceptions"], [])
 
     def test_catches_bare_exception_and_system_exception(self):
         self.write(PREFIX + "Exception: boom\n   at Foo.Bar()\n" +
@@ -220,7 +227,7 @@ class LogOracleTests(unittest.TestCase):
     def test_rule_validation_rejects_missing_reason_and_bad_regex(self):
         with self.assertRaises(ValueError):
             log_oracle.validate_rules([{"type": "Exception", "terminal_frame_regex": ".*"}])
-        with self.assertRaises(Exception):
+        with self.assertRaises(re.error):
             log_oracle.validate_rules([dict(REJECTION_RULE, terminal_frame_regex="(")])
 
     def test_copy_failure_produces_json_error(self):
