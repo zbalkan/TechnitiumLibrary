@@ -85,11 +85,20 @@ def classify(kind: str, message: str, frames: list[str], rules: list[dict]) -> d
     return None
 
 
+INNER_END = re.compile(r"^\s*--- End of inner exception stack trace ---\s*$")
+
+
 def _exception_headers(record: list[str]):
-    """Yield exception headers, including inner exceptions, excluding ordinary labels."""
+    """Recognize top-level headers and only explicitly delimited inner headers."""
     for index, line in enumerate(record):
+        first = True
         for match in EXCEPTION.finditer(line):
-            if match.group(1).endswith(("Exception", "Error")):
+            if not match.group(1).endswith(("Exception", "Error")):
+                continue
+            if first:
+                first = False
+                yield index, match
+            elif line[:match.start()].rstrip().endswith("--->"):
                 yield index, match
 
 
@@ -97,28 +106,52 @@ def _classify_record(record: list[str], source: str, rules: list[dict]) -> list[
     entry = ENTRY.match(record[0])
     if entry is None:
         raise ValueError(f"Invalid log record header in {source}")
+
     headers = list(_exception_headers(record))
-    findings = []
+    findings = [
+        {"log": source, "timestamp": entry.group(1), "timezone": entry.group(2),
+         "type": match.group(1), "message": "", "frames": []}
+        for _, match in headers
+    ]
+
+    # Capture each message without folding a same-line nested exception into it.
     for position, (index, match) in enumerate(headers):
-        next_index, next_match = headers[position + 1] if position + 1 < len(headers) else (None, None)
-        end = next_index if next_index is not None else len(record)
-        kind = match.group(1)
-        # A .NET inner exception can appear on the same physical log line.
-        # Do not let a greedy message capture consume its exception header.
-        message_end = next_match.start() if next_index == index else len(record[index])
-        message = record[index][match.end():message_end].rstrip()
-        frames = [frame.group(1) for line in record[index + 1:end]
-                  if (frame := FRAME.match(line))]
-        rule = classify(kind, message, frames, rules)
-        findings.append({
-            "log": source,
-            "timestamp": entry.group(1),
-            "timezone": entry.group(2),
-            "type": kind, "message": message,
-            "frames": frames[:5], "terminal_frame": frames[-1] if frames else None,
-            "allowed": rule is not None,
-            "reason": rule["reason"] if rule else None,
-        })
+        next_header = headers[position + 1] if position + 1 < len(headers) else None
+        end = next_header[1].start() if next_header and next_header[0] == index else len(record[index])
+        message = record[index][match.end():end].rstrip()
+        if next_header and next_header[0] == index and message.endswith("--->"):
+            message = message[:-4].rstrip()
+        findings[position]["message"] = message
+
+    # A .NET inner exception owns frames up to the end-of-inner-stack marker;
+    # frames following that marker belong to its outer exception. Without a
+    # marker we do not infer missing frames or silently allow a stackless outer.
+    stack: list[int] = []
+    by_line: dict[int, list[tuple[int, int, bool]]] = {}
+    for position, (index, match) in enumerate(headers):
+        nested = record[index][:match.start()].rstrip().endswith("--->")
+        by_line.setdefault(index, []).append((match.start(), position, nested))
+
+    for index, line in enumerate(record):
+        for _, position, nested in by_line.get(index, []):
+            if nested and stack:
+                stack.append(position)
+            else:
+                stack = [position]
+        if INNER_END.match(line) and len(stack) > 1:
+            stack.pop()
+            continue
+        frame = FRAME.match(line)
+        if frame and stack:
+            findings[stack[-1]]["frames"].append(frame.group(1))
+
+    for finding in findings:
+        frames = finding["frames"]
+        rule = classify(finding["type"], finding["message"], frames, rules)
+        finding["terminal_frame"] = frames[-1] if frames else None
+        finding["frames"] = frames[:5]
+        finding["allowed"] = rule is not None
+        finding["reason"] = rule["reason"] if rule else None
     return findings
 
 

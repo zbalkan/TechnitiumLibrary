@@ -123,6 +123,47 @@ class NegativeControlTests(unittest.TestCase):
         self.assertEqual(report["status"], "failed")
         self.assertEqual(report["production_unexpected_exceptions"], 1)
 
+    def test_copy_timeout_uses_remaining_deadline(self):
+        process = mock.Mock(returncode=0)
+        observed = []
+
+        def copy(*args, **kwargs):
+            observed.append(kwargs["timeout"])
+            return process
+
+        with (mock.patch.object(negative.time, "monotonic",
+                                side_effect=[100.0, 100.0, 100.5]),
+              mock.patch.object(negative.subprocess, "run", side_effect=copy),
+              mock.patch.object(negative, "evaluate", return_value={
+                  "status": "failed", "production_status": "passed",
+              })):
+            result = negative.copy_and_verify("tdns", self.baseline, self.rules, 2)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["attempts"], 1)
+        self.assertEqual(observed, [2.0])
+
+    def test_no_copy_starts_after_deadline(self):
+        with (mock.patch.object(negative.time, "monotonic",
+                                side_effect=[100.0, 101.0]),
+              mock.patch.object(negative.subprocess, "run") as copy):
+            result = negative.copy_and_verify("tdns", self.baseline, self.rules, 1)
+        copy.assert_not_called()
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["attempts"], 0)
+
+    def test_malformed_allowlist_regex_produces_json_error(self):
+        rules = self.root / "bad-rules.json"
+        rules.write_text(json.dumps([dict(self.rules[0], terminal_frame_regex="(")]))
+        out = self.root / "regex-error.json"
+        rc = negative.main([
+            "verify", "--baseline", str(self.baseline),
+            "--allowlist", str(rules), "--output", str(out),
+        ])
+        self.assertEqual(rc, 1)
+        result = json.loads(out.read_text())
+        self.assertEqual(result["status"], "error")
+        self.assertIn("error", result["reason"].lower())
+
     def test_sender_errors_create_json(self):
         out = self.root / "out.json"
         with mock.patch.object(negative, "send", side_effect=socket.timeout("no response")):

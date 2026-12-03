@@ -88,13 +88,19 @@ def copy_and_verify(container: str, baseline: Path, rules: list[dict],
     attempts = 0
     last = None
     while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return last if last is not None else {
+                "status": "failed", "control": "compression-loop", "attempts": attempts,
+                "reason": "Network negative-control deadline expired before copying logs",
+            }
         attempts += 1
         with tempfile.TemporaryDirectory(prefix="dns-negative-control-") as root:
             logs = Path(root) / "logs"
             logs.mkdir()
             result = subprocess.run(
                 ["docker", "cp", f"{container}:/etc/dns/logs/.", str(logs)],
-                capture_output=True, text=True, timeout=10, check=False,
+                capture_output=True, text=True, timeout=min(10, remaining), check=False,
             )
             if result.returncode:
                 raise RuntimeError(f"docker cp failed ({result.returncode}): {result.stderr[:300]}")
@@ -132,7 +138,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise ValueError("Timeout must be positive")
             rules = log_oracle.validate_rules(json.loads(args.allowlist.read_text()))
             report = copy_and_verify(args.container, args.baseline, rules, args.timeout)
-    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+    except (OSError, ValueError, RuntimeError, re.error, subprocess.TimeoutExpired) as error:
         report = {"status": "error", "control": "compression-loop",
                   "reason": f"{type(error).__name__}: {error}"}
     args.output.parent.mkdir(parents=True, exist_ok=True)

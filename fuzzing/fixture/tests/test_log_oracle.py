@@ -85,12 +85,60 @@ class LogOracleTests(unittest.TestCase):
 
     def test_inner_exception_cannot_hide_under_approved_outer_exception(self):
         self.write(self.rejection("wrapper")[:-1] +
-                   " ---> System.NullReferenceException: broken\n"
-                   "   at TechnitiumLibrary.Net.Dns.DnsDatagram.ReadFrom(Stream s)\n")
+                   "\n ---> System.NullReferenceException: broken\n"
+                   "   at Inner.Throw()\n"
+                   "   --- End of inner exception stack trace ---\n"
+                   "   at " + PARSER_FRAME + "\n")
         result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
         self.assertEqual(result["status"], "failed")
-        self.assertTrue(any(e["type"] == "System.NullReferenceException"
-                            and not e["allowed"] for e in result["exceptions"]))
+        self.assertEqual(len(result["exceptions"]), 2)
+        outer, inner = result["exceptions"]
+        self.assertTrue(outer["allowed"])
+        self.assertEqual(outer["terminal_frame"], PARSER_FRAME)
+        self.assertFalse(inner["allowed"])
+        self.assertEqual(inner["terminal_frame"], "Inner.Throw()")
+
+    def test_exception_like_text_in_message_is_not_a_nested_exception(self):
+        self.write(self.rejection("Error: detail; System.InvalidOperationException: explanatory text"))
+        result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(len(result["exceptions"]), 1)
+        self.assertTrue(result["exceptions"][0]["allowed"])
+
+    def test_same_line_inner_exception_owns_only_its_stack(self):
+        self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: wrapper"
+                   " ---> System.NullReferenceException: broken\n"
+                   "   at Inner.Throw()\n"
+                   "   --- End of inner exception stack trace ---\n"
+                   "   at " + PARSER_FRAME + "\n")
+        result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
+        self.assertEqual([x["allowed"] for x in result["exceptions"]], [True, False])
+        self.assertEqual([x["terminal_frame"] for x in result["exceptions"]],
+                         [PARSER_FRAME, "Inner.Throw()"])
+        self.assertEqual(result["exceptions"][0]["message"], "wrapper")
+
+    def test_inner_exception_without_end_marker_does_not_inherit_outer_frame(self):
+        self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: wrapper"
+                   " ---> System.NullReferenceException: broken\n"
+                   "   at Inner.Throw()\n")
+        result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
+        self.assertEqual([x["allowed"] for x in result["exceptions"]], [False, False])
+        self.assertEqual(result["exceptions"][0]["terminal_frame"], None)
+
+    def test_nested_exception_stack_frames_are_assigned_to_each_level(self):
+        self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: wrapper"
+                   " ---> System.InvalidOperationException: middle"
+                   " ---> System.NullReferenceException: inner\n"
+                   "   at Inner.Throw()\n"
+                   "   --- End of inner exception stack trace ---\n"
+                   "   at Middle.Throw()\n"
+                   "   --- End of inner exception stack trace ---\n"
+                   "   at " + PARSER_FRAME + "\n")
+        result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
+        self.assertEqual([x["terminal_frame"] for x in result["exceptions"]],
+                         [PARSER_FRAME, "Middle.Throw()", "Inner.Throw()"])
+        self.assertEqual([x["allowed"] for x in result["exceptions"]],
+                         [True, False, False])
 
     def test_optional_message_regex_uses_fullmatch(self):
         self.write(self.rejection("unexpected expected text suffix"))
