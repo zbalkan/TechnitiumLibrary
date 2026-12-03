@@ -6,13 +6,6 @@ name: Fuzzing fixture
 
 on:
   workflow_dispatch:
-  # Validate this standalone implementation branch without opening a PR.
-  push:
-    branches:
-      - fuzz/fixture-negative-control
-    paths:
-      - "fuzzing/fixture/**"
-      - ".github/workflows/fuzz-fixture.yml"
   pull_request:
     paths:
       - "fuzzing/fixture/**"

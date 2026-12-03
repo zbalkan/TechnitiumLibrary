@@ -72,10 +72,18 @@ In CI the web service listens on `127.0.0.1` inside the server container, so
 only the API-facing setup scripts run in a sidecar sharing its network
 namespace. `fuzz_dns.py` runs in a separate container on `fuzznet` without
 API credentials and reaches the server only through its DNS listener
-(see `.github/workflows/fuzz-fixture.yml`). The workflow runs on relevant pull requests and manual dispatches. The
-`fuzz/fixture-negative-control` implementation branch also has a temporary
-push trigger so its live checks can run without a pull request. Signed UPDATE and AXFR/IXFR
-variants are deferred until the campaign actually exercises those operations. It validates the fixture and sends 80 deterministic malformed DNS inputs over both UDP and TCP from a container on the internal Docker network. Response timeouts and disconnects are counted, not automatically treated as server defects. A valid authoritative SOA probe checks service availability over both transports every ten inputs. JSON evidence includes the seed, outcome counts and, for a health failure, the triggering packet in hexadecimal. This is a bounded smoke campaign, not coverage-guided fuzzing or DNS protocol-conformance testing. The workflow does not restore from the backup while consistency is unresolved. The upstream checkout is pinned for reproducibility.
+(see `.github/workflows/fuzz-fixture.yml`). The workflow runs on relevant pull requests and manual dispatches.
+Signed UPDATE and AXFR/IXFR variants are deferred until the campaign
+actually exercises those operations. The fixture sends 80 deterministic
+malformed DNS inputs over UDP and TCP from a container on the isolated
+Docker network. Response timeouts and disconnects are recorded rather
+than automatically classified as server defects. A valid authoritative
+SOA probe checks availability on both transports after every ten
+inputs. Evidence includes the seed, outcome counts and, on a health
+failure, the triggering packet in hexadecimal. This is a bounded
+resilience campaign, not coverage-guided or DNS conformance testing.
+Backup restoration remains disabled while consistency is unresolved.
+The upstream server revision is pinned for reproducibility.
 
 ## Server exception oracle (Phase 1.1)
 
