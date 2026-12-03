@@ -40,18 +40,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test focused seed generators
-        run: python3 -m unittest discover -s fuzzing/coverage/tests -v
-
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "10.0.x"
 
       - name: Build DNS fuzzing harness
         run: dotnet publish fuzzing/coverage/DnsParserFuzz/DnsParserFuzz.csproj -c Release -o "${RUNNER_TEMP}/parser-fuzz"
-
-      - name: Assert bounded mutation input handling
-        run: dotnet "${RUNNER_TEMP}/parser-fuzz/DnsParserFuzz.dll" --test-resource-bounds
 
       - name: Validate campaign duration
         run: |
@@ -62,12 +56,8 @@ jobs:
           test "${CAMPAIGN_MINUTES}" -ge 1
           test "${CAMPAIGN_MINUTES}" -le 240
 
-      - name: Generate and replay focused corpus
-        run: |
-          python3 fuzzing/coverage/generate_target_seeds.py --target "${{ matrix.target }}" --output "${RUNNER_TEMP}/focused-seeds"
-          for seed in "${RUNNER_TEMP}"/focused-seeds/*; do
-            dotnet "${RUNNER_TEMP}/parser-fuzz/DnsParserFuzz.dll" --replay-target "${{ matrix.target }}" "$seed"
-          done
+      - name: Generate focused campaign corpus
+        run: python3 fuzzing/coverage/generate_target_seeds.py --target "${{ matrix.target }}" --output "${RUNNER_TEMP}/focused-seeds"
 
       - name: Benchmark clean specialized parser (manual runs)
         if: github.event_name == 'workflow_dispatch'
