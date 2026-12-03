@@ -123,7 +123,7 @@ class LogOracleTests(unittest.TestCase):
                    "   at Inner.Throw()\n")
         result = log_oracle.scan(self.logs, self.baseline, [REJECTION_RULE])
         self.assertEqual([x["allowed"] for x in result["exceptions"]], [False, False])
-        self.assertEqual(result["exceptions"][0]["terminal_frame"], None)
+        self.assertIsNone(result["exceptions"][0]["terminal_frame"])
 
     def test_nested_exception_stack_frames_are_assigned_to_each_level(self):
         self.write(PREFIX + "TechnitiumLibrary.Net.Dns.DnsClientException: wrapper"

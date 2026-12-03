@@ -40,7 +40,7 @@ def send(host: str, port: int, timeout: float) -> dict:
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
         sock.sendto(payload, (host, port))
-        response, remote = sock.recvfrom(65535)
+        response, _ = sock.recvfrom(65535)
     if len(response) < 12:
         raise ValueError("Negative-control response has a truncated DNS header")
     request_id, = struct.unpack_from("!H", payload)
