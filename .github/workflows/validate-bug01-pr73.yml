@@ -36,13 +36,20 @@ jobs:
           path: candidate
           persist-credentials: false
 
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: zbalkan/TechnitiumLibrary
+          ref: 4a5a530ac6c4114e72216e0b9c74208a7a5e3fa0
+          path: parent
+          persist-credentials: false
+
       - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: "10.0.x"
 
       - name: Build clean uninstrumented name targets from each source revision
         run: |
-          for target in upstream candidate; do
+          for target in upstream parent candidate; do
             mkdir -p "$target/fuzzing/coverage"
             cp -a validation/fuzzing/coverage/DnsParserFuzz "$target/fuzzing/coverage/"
             dotnet publish "$target/fuzzing/coverage/DnsParserFuzz/DnsParserFuzz.csproj" -c Release -o "${RUNNER_TEMP}/${target}-parser"
@@ -51,7 +58,7 @@ jobs:
       - name: Replay original SHA-256-verified BUG-01 inputs
         run: |
           ulimit -c 0
-          python3 validation/tests/repros/bug01/compare_pr73.py --upstream "${RUNNER_TEMP}/upstream-parser/DnsParserFuzz.dll" --candidate "${RUNNER_TEMP}/candidate-parser/DnsParserFuzz.dll" --output "${RUNNER_TEMP}/bug01-comparison"
+          python3 validation/tests/repros/bug01/compare_pr73.py --upstream "${RUNNER_TEMP}/upstream-parser/DnsParserFuzz.dll" --parent "${RUNNER_TEMP}/parent-parser/DnsParserFuzz.dll" --candidate "${RUNNER_TEMP}/candidate-parser/DnsParserFuzz.dll" --output "${RUNNER_TEMP}/bug01-comparison"
 
       - name: Archive comparison and original inputs
         if: always()
