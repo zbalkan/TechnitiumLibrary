@@ -23,3 +23,5 @@ jobs:
         run: dotnet build TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj --configuration Release --no-restore
       - name: Report resolved dependencies
         run: dotnet list TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj package --include-transitive
+      - name: Run deterministic ML-DSA qualification
+        run: dotnet run --project tests/MLDsaQualification/MLDsaQualification.csproj --configuration Release
