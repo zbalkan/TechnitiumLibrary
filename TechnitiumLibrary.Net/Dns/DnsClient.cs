@@ -3394,6 +3394,67 @@ namespace TechnitiumLibrary.Net.Dns
             return currentDnsKeyRecords;
         }
 
+        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, out bool tooManyKeyTagCollisions)
+        {
+            //find valid DNSKEY using DS digest
+            if (lastDSRecords.Count > 1)
+            {
+                //reverse sort DS by digest type
+                List<DnsResourceRecord> sortedLastDSRecords = new List<DnsResourceRecord>(lastDSRecords);
+                sortedLastDSRecords.Sort(delegate (DnsResourceRecord x, DnsResourceRecord y)
+                {
+                    return (x.RDATA as DnsDSRecordData).DigestType.CompareTo((y.RDATA as DnsDSRecordData).DigestType) * -1;
+                });
+
+                lastDSRecords = sortedLastDSRecords;
+            }
+
+            List<DnsResourceRecord> sepDnsKeyRecords = new List<DnsResourceRecord>(2);
+            tooManyKeyTagCollisions = false;
+
+            foreach (DnsResourceRecord dnsKeyRecord in dnsKeyRecords)
+            {
+                if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
+                    continue;
+
+                DnsDNSKEYRecordData dnsKey = dnsKeyRecord.RDATA as DnsDNSKEYRecordData;
+
+                if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
+                    continue; //cannot use revoked DNSKEY to validate the DNSKEY response
+
+                int maxKeyTagCollisions = KEY_TRAP_MAX_KEY_TAG_COLLISIONS;
+
+                foreach (DnsResourceRecord dsRecord in lastDSRecords)
+                {
+                    if (!dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    DnsDSRecordData ds = dsRecord.RDATA as DnsDSRecordData;
+
+                    if ((ds.KeyTag == dnsKey.ComputedKeyTag) && (ds.Algorithm == dnsKey.Algorithm) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                    {
+                        //found DS
+                        if (dnsKey.IsDnsKeyValid(dnsKeyRecord.Name, ds))
+                        {
+                            //found match
+                            sepDnsKeyRecords.Add(dnsKeyRecord);
+                            break;
+                        }
+
+                        maxKeyTagCollisions--;
+
+                        if (maxKeyTagCollisions < 1)
+                        {
+                            tooManyKeyTagCollisions = true;
+                            break; //too many key tag collisions
+                        }
+                    }
+                }
+            }
+
+            return sepDnsKeyRecords;
+        }
+
         private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
@@ -3437,61 +3498,7 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                 }
 
-                //find valid DNSKEY using DS digest
-                if (lastDSRecords.Count > 1)
-                {
-                    //reverse sort DS by digest type
-                    List<DnsResourceRecord> sortedLastDSRecords = new List<DnsResourceRecord>(lastDSRecords);
-                    sortedLastDSRecords.Sort(delegate (DnsResourceRecord x, DnsResourceRecord y)
-                    {
-                        return (x.RDATA as DnsDSRecordData).DigestType.CompareTo((y.RDATA as DnsDSRecordData).DigestType) * -1;
-                    });
-
-                    lastDSRecords = sortedLastDSRecords;
-                }
-
-                List<DnsResourceRecord> sepDnsKeyRecords = new List<DnsResourceRecord>(2);
-                bool tooManyKeyTagCollisions = false;
-
-                foreach (DnsResourceRecord dnsKeyRecord in dnsKeyResponse.Answer)
-                {
-                    if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
-                        continue;
-
-                    DnsDNSKEYRecordData dnsKey = dnsKeyRecord.RDATA as DnsDNSKEYRecordData;
-
-                    if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
-                        continue; //cannot use revoked DNSKEY to validate the DNSKEY response
-
-                    int maxKeyTagCollisions = KEY_TRAP_MAX_KEY_TAG_COLLISIONS;
-
-                    foreach (DnsResourceRecord dsRecord in lastDSRecords)
-                    {
-                        if (!dsRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase))
-                            continue;
-
-                        DnsDSRecordData ds = dsRecord.RDATA as DnsDSRecordData;
-
-                        if ((ds.KeyTag == dnsKey.ComputedKeyTag) && (ds.Algorithm == dnsKey.Algorithm) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
-                        {
-                            //found DS
-                            if (dnsKey.IsDnsKeyValid(dnsKeyRecord.Name, ds))
-                            {
-                                //found match
-                                sepDnsKeyRecords.Add(dnsKeyRecord);
-                                break;
-                            }
-
-                            maxKeyTagCollisions--;
-
-                            if (maxKeyTagCollisions < 1)
-                            {
-                                tooManyKeyTagCollisions = true;
-                                break; //too many key tag collisions
-                            }
-                        }
-                    }
-                }
+                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, out bool tooManyKeyTagCollisions);
 
                 if (sepDnsKeyRecords.Count == 0)
                 {
