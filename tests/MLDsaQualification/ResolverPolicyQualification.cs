@@ -37,7 +37,18 @@ internal static class ResolverPolicyQualification
     private static DnsResourceRecord UnsupportedDigestDs(DnsResourceRecord key)
     {
         DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
-        return new(Zone, DnsResourceRecordType.DS, DnsClass.IN, Ttl, new DnsDSRecordData(data.ComputedKeyTag, data.Algorithm, (DnssecDigestType)250, new byte[32]));
+        // Unknown digest types are accepted from the wire, not by the authoring constructor.
+        using MemoryStream wire = new(new byte[38]); // RDLENGTH + key tag + algorithm + digest type + 32 digest bytes
+        wire.WriteByte(0);
+        wire.WriteByte(36);
+        wire.WriteByte((byte)(data.ComputedKeyTag >> 8));
+        wire.WriteByte((byte)data.ComputedKeyTag);
+        wire.WriteByte((byte)data.Algorithm);
+        wire.WriteByte(250);
+        wire.Position = 0;
+        DnsDSRecordData parsed = new(wire);
+        Require((byte)parsed.DigestType == 250 && parsed.KeyTag == data.ComputedKeyTag && parsed.Algorithm == data.Algorithm && parsed.Digest.Length == 32 && wire.Position == wire.Length, "Unsupported digest wire fixture was not parsed correctly.");
+        return new(Zone, DnsResourceRecordType.DS, DnsClass.IN, Ttl, parsed);
     }
 
     private static bool Requires(IReadOnlyList<DnsResourceRecord> records)
@@ -45,7 +56,7 @@ internal static class ResolverPolicyQualification
 
     private static List<DnsResourceRecord> Match(IReadOnlyList<DnsResourceRecord> keys, IReadOnlyList<DnsResourceRecord> ds, out bool collisions)
     {
-        object?[] args = [keys, ds, Zone, DnsClass.IN, Requires(ds), false];
+        object[] args = [keys, ds, Zone, DnsClass.IN, Requires(ds), false];
         List<DnsResourceRecord> result = (List<DnsResourceRecord>)MatchMethod.Invoke(null, args)!;
         collisions = (bool)args[5]!;
         return result;
@@ -77,7 +88,7 @@ internal static class ResolverPolicyQualification
         return new(first.Name, DnsResourceRecordType.RRSIG, first.Class, Ttl, Header(signature));
     }
 
-    private static void Validate(DnsResourceRecord[] rrset, DnsResourceRecord[] signatures, IReadOnlyList<DnsResourceRecord> keys, Dictionary<string, bool> policy, bool secure, DnsClient.ResolverContext? context = null, bool authority = false)
+    private static void Validate(DnsResourceRecord[] rrset, DnsResourceRecord[] signatures, IReadOnlyList<DnsResourceRecord> keys, Dictionary<string, bool> policy, bool secure, DnsClient.ResolverContext context = null, bool authority = false)
     {
         DnsResourceRecord[] records = [.. rrset, .. signatures];
         DnsDatagram response = new(0, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError,
