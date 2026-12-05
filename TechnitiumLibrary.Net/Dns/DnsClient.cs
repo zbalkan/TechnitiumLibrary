@@ -3394,18 +3394,18 @@ namespace TechnitiumLibrary.Net.Dns
             return currentDnsKeyRecords;
         }
 
-        private static bool IsMldsaRequired(IReadOnlyList<DnsResourceRecord> dsRecords)
+        private static bool IsMldsaRequired(IReadOnlyList<DnsResourceRecord> dsRecords, string ownerName, DnsClass @class)
         {
             foreach (DnsResourceRecord record in dsRecords)
             {
-                if (record.RDATA is DnsDSRecordData ds && (ds.Algorithm == DnssecAlgorithm.MLDSA44) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                if ((record.Type == DnsResourceRecordType.DS) && record.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) && (record.Class == @class) && (record.RDATA is DnsDSRecordData ds) && (ds.Algorithm == DnssecAlgorithm.MLDSA44) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
                     return true;
             }
 
             return false;
         }
 
-        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, bool requireMldsa, out bool tooManyKeyTagCollisions)
+        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, DnsClass @class, bool requireMldsa, out bool tooManyKeyTagCollisions)
         {
             //find valid DNSKEY using DS digest
             if (lastDSRecords.Count > 1)
@@ -3425,7 +3425,7 @@ namespace TechnitiumLibrary.Net.Dns
 
             foreach (DnsResourceRecord dnsKeyRecord in dnsKeyRecords)
             {
-                if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
+                if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class))
                     continue;
 
                 DnsDNSKEYRecordData dnsKey = dnsKeyRecord.RDATA as DnsDNSKEYRecordData;
@@ -3440,7 +3440,7 @@ namespace TechnitiumLibrary.Net.Dns
 
                 foreach (DnsResourceRecord dsRecord in lastDSRecords)
                 {
-                    if (!dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase))
+                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != @class))
                         continue;
 
                     DnsDSRecordData ds = dsRecord.RDATA as DnsDSRecordData;
@@ -3473,7 +3473,7 @@ namespace TechnitiumLibrary.Net.Dns
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
             DnsQuestionRecord dnsKeyQuestion = new DnsQuestionRecord(lastDSRecord.Name, DnsResourceRecordType.DNSKEY, lastDSRecord.Class);
-            bool requireMldsa = IsMldsaRequired(lastDSRecords);
+            bool requireMldsa = IsMldsaRequired(lastDSRecords, dnsKeyQuestion.Name, dnsKeyQuestion.Class);
 
             //query cache without CD & DO flags
             DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.None);
@@ -3513,7 +3513,7 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                 }
 
-                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, requireMldsa, out bool tooManyKeyTagCollisions);
+                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, dnsKeyQuestion.Class, requireMldsa, out bool tooManyKeyTagCollisions);
 
                 if (sepDnsKeyRecords.Count == 0)
                 {
