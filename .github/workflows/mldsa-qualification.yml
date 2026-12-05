@@ -1,0 +1,25 @@
+name: ML-DSA qualification
+
+on:
+  push:
+    branches:
+      - fix/mldsa-dnssec-qualification
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Restore DNS library
+        run: dotnet restore TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj
+      - name: Build DNS library
+        run: dotnet build TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj --configuration Release --no-restore
+      - name: Report resolved dependencies
+        run: dotnet list TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj package --include-transitive
