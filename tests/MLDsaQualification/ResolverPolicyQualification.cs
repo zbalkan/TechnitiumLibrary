@@ -335,10 +335,53 @@ internal static class ResolverPolicyQualification
         });
     }
 
+    private static void ClassicalQualification(Action<string, Action> check)
+    {
+        foreach (DnssecAlgorithm algorithm in new[] { DnssecAlgorithm.RSASHA256, DnssecAlgorithm.RSASHA512, DnssecAlgorithm.ECDSAP256SHA256, DnssecAlgorithm.ECDSAP384SHA384 })
+        {
+            check("Classical regression: " + algorithm, () =>
+            {
+                bool rsaAlgorithm = algorithm == DnssecAlgorithm.RSASHA256 || algorithm == DnssecAlgorithm.RSASHA512;
+                using System.Security.Cryptography.RSA rsa = rsaAlgorithm ? System.Security.Cryptography.RSA.Create(2048) : null;
+                using System.Security.Cryptography.ECDsa ec = rsaAlgorithm ? null : System.Security.Cryptography.ECDsa.Create(algorithm == DnssecAlgorithm.ECDSAP256SHA256 ? System.Security.Cryptography.ECCurve.NamedCurves.nistP256 : System.Security.Cryptography.ECCurve.NamedCurves.nistP384);
+                DnssecPublicKey publicKey = rsaAlgorithm ? new DnssecRsaPublicKey(rsa.ExportParameters(false)) : new DnssecEcdsaPublicKey(ec.ExportParameters(false));
+                DnsDNSKEYRecordData data = new(DnsDnsKeyFlag.ZoneKey, 3, algorithm, DnssecPublicKey.Parse(algorithm, publicKey.RawPublicKey));
+                DnsResourceRecord key = new(Zone, DnsResourceRecordType.DNSKEY, DnsClass.IN, Ttl, data);
+                Require(Match([key], [Ds(key)], out _).SequenceEqual([key]), "Classical DS matching failed.");
+                foreach (bool strict in new[] { false, true })
+                {
+                    DnsResourceRecord[] records = Mx();
+                    DnsRRSIGRecordData Header(byte[] sig) => new(DnsResourceRecordType.MX, algorithm, 2, Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, Zone, sig);
+                    Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), records, out byte[] hash, out _), "Classical canonicalisation failed.");
+                    byte[] signature = rsaAlgorithm ? rsa.SignHash(hash, DnsRRSIGRecordData.GetHashAlgorithmName(algorithm), System.Security.Cryptography.RSASignaturePadding.Pkcs1) : ec.SignHash(hash, System.Security.Cryptography.DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+                    DnsResourceRecord sig = new(Zone, DnsResourceRecordType.RRSIG, DnsClass.IN, Ttl, Header(signature));
+                    Validate(records, [sig], [key], Policy(strict), !strict);
+                }
+            });
+        }
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
         DSCacheQualification(check);
+        ClassicalQualification(check);
+        check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+            FixtureClient client = new(KeyResponse([ed], Sign([ed], ed)));
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            bool rejected = false;
+            try { _ = RetrieveKeys([Ds(ml), Ds(ed)], client, new DnsCache(), policy, new()); }
+            catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException")
+            {
+                rejected = true;
+                Require(ex.Message.Contains("No ML-DSA-44 DNSKEY matches the DS records"), "Missing ML-DSA-specific diagnostic.");
+            }
+            Require(rejected && !policy.ContainsKey(Zone), "Unmatched strict DS established policy.");
+        });
+
 
         check("Policy: authenticated DS input eligibility", () =>
         {

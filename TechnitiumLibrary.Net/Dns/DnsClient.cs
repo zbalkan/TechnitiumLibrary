@@ -3596,12 +3596,13 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                     else
                     {
-                        dnsKeyResponse.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.DNSKEYMissing, "Attack detected! No SEP matching the DS found for " + dnsKeyQuestion.Name.ToLowerInvariant());
+                        string error = requireMldsa ? "No ML-DSA-44 DNSKEY matches the DS records for " : "Attack detected! No SEP matching the DS found for ";
+                        dnsKeyResponse.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.DNSKEYMissing, error + dnsKeyQuestion.Name.ToLowerInvariant());
                         cache.CacheResponse(dnsKeyResponse, true);
 
                         dnsKeyResponse.Metadata?.NameServer?.Metadata.MarkMisconfigured();
 
-                        throw new DnsClientResponseDnssecValidationException("Attack detected! DNSSEC validation failed due to unable to find a SEP DNSKEY matching the DS for owner name: " + dnsKeyQuestion.Name.ToLowerInvariant(), dnsKeyResponse);
+                        throw new DnsClientResponseDnssecValidationException(requireMldsa ? "DNSSEC validation failed: " + error + dnsKeyQuestion.Name.ToLowerInvariant() : "Attack detected! DNSSEC validation failed due to unable to find a SEP DNSKEY matching the DS for owner name: " + dnsKeyQuestion.Name.ToLowerInvariant(), dnsKeyResponse);
                     }
                 }
 

@@ -55,6 +55,7 @@ namespace TechnitiumLibrary.Net.Dns.Dnssec
             if (signature.Length != SIGNATURE_LENGTH)
                 return false;
 
+            //The deterministic flag affects signing only; verification uses pure ML-DSA with an empty context.
             MLDsaSigner verifier = new MLDsaSigner(MLDsaParameters.ml_dsa_44, false);
             verifier.Init(false, _mldsaPublicKey);
             verifier.BlockUpdate(hash, 0, hash.Length);
