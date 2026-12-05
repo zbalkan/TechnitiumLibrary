@@ -2841,8 +2841,10 @@ namespace TechnitiumLibrary.Net.Dns
 
         private static async Task DnssecValidateResponseAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
+            Dictionary<string, bool> mldsaRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+
             //find current DNSKEY
-            IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords = await GetDnsKeyForAsync(lastDSRecords, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+            IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords = await GetDnsKeyForAsync(lastDSRecords, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
 
             string lastDSOwnerName = lastDSRecords[0].Name;
             DnsClass @class = response.Question[0].Class;
@@ -2867,19 +2869,19 @@ namespace TechnitiumLibrary.Net.Dns
                 {
                     //signer's name is a subdomain for last DS record owner name
                     //find signer's DNSKEYs
-                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, context, cancellationToken);
+                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
                 else
                 {
                     //signer's name is not related to last DS record
                     //get root's DNSKEYs
-                    IReadOnlyList<DnsResourceRecord> rootDnsKeyRecords = await GetDnsKeyForAsync(ROOT_TRUST_ANCHORS, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+                    IReadOnlyList<DnsResourceRecord> rootDnsKeyRecords = await GetDnsKeyForAsync(ROOT_TRUST_ANCHORS, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
 
                     //find signer's DNSKEYs
                     if (signersName.Length == 0)
                         dnsKeyRecords = rootDnsKeyRecords;
                     else
-                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, rootDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, context, cancellationToken);
+                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, rootDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
 
                 if (dnsKeyRecords is null)
@@ -2898,7 +2900,7 @@ namespace TechnitiumLibrary.Net.Dns
             try
             {
                 //verify signature for all records in response
-                await DnssecValidateSignatureAsync(response, allDnsKeyRecords, unsignedZones, context);
+                await DnssecValidateSignatureAsync(response, allDnsKeyRecords, unsignedZones, mldsaRequirements, context);
 
                 //validate proofs for response
                 switch (response.RCODE)
@@ -3073,7 +3075,7 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string> unsignedZones, ResolverContext context = null)
+        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string> unsignedZones, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null)
         {
             //check if any DNSKEY with a supported algorithm is available
             if (!DnsDNSKEYRecordData.IsAnyDnssecAlgorithmSupported(dnsKeyRecords))
@@ -3101,23 +3103,23 @@ namespace TechnitiumLibrary.Net.Dns
 
             if (response.Answer.Count > 0)
             {
-                await DnssecValidateSignatureAsync(response, response.Answer, dnsKeyRecords, unsignedZones, false, false, context);
+                await DnssecValidateSignatureAsync(response, response.Answer, dnsKeyRecords, unsignedZones, false, false, mldsaRequirements, context);
 
                 if (response.Question[0].Type == DnsResourceRecordType.DNSKEY)
                     dnsKeyRecords = response.Answer; //use all DNSKEYs for validating authority & additional sections
             }
 
             if (response.Authority.Count > 0)
-                await DnssecValidateSignatureAsync(response, response.Authority, dnsKeyRecords, unsignedZones, true, false, context);
+                await DnssecValidateSignatureAsync(response, response.Authority, dnsKeyRecords, unsignedZones, true, false, mldsaRequirements, context);
 
             if (response.Additional.Count > 1) //OPT record always exists
-                await DnssecValidateSignatureAsync(response, response.Additional, dnsKeyRecords, unsignedZones, false, true, context);
+                await DnssecValidateSignatureAsync(response, response.Additional, dnsKeyRecords, unsignedZones, false, true, mldsaRequirements, context);
 
             //update all record status
             response.SetDnssecStatusForAllRecords(DnssecStatus.Indeterminate);
         }
 
-        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string> unsignedZones, bool isAuthoritySection, bool isAdditionalSection, ResolverContext context = null)
+        private static async Task DnssecValidateSignatureAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<string> unsignedZones, bool isAuthoritySection, bool isAdditionalSection, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null)
         {
             Dictionary<string, Dictionary<DnsResourceRecordType, List<DnsResourceRecord>>> groupedRecords = DnsResourceRecord.GroupRecords(records, true);
 
@@ -3182,6 +3184,10 @@ namespace TechnitiumLibrary.Net.Dns
 
                             //The RRSIG RR's Type Covered field MUST equal the RRset's type.
                             if (rrsig.TypeCovered != rrsetType)
+                                continue;
+
+                            //Apply the policy of the authenticated signing zone, not the RRset owner.
+                            if (!mldsaRequirements.TryGetValue(rrsig.SignersName, out bool requireMldsa) || (requireMldsa && (rrsig.Algorithm != DnssecAlgorithm.MLDSA44)))
                                 continue;
 
                             //KeyTrap mitigation
@@ -3352,7 +3358,7 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>> FindDnsKeyForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, ResolverContext context = null, CancellationToken cancellationToken = default)
+        private static async Task<IReadOnlyList<DnsResourceRecord>> FindDnsKeyForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             string dnsKeyOwnerName = currentDnsKeyRecords[0].Name;
 
@@ -3373,7 +3379,7 @@ namespace TechnitiumLibrary.Net.Dns
                     continue; //continue till current DNSKEY domain name
 
                 //find DS
-                IReadOnlyList<DnsResourceRecord> nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, context, cancellationToken);
+                IReadOnlyList<DnsResourceRecord> nextDSRecords = await GetDSForAsync(nextDomain, @class, currentDnsKeyRecords, dnsClient, cache, udpPayloadSize, originalResponse, mldsaRequirements, context, cancellationToken);
 
                 if (nextDSRecords is null)
                 {
@@ -3383,7 +3389,7 @@ namespace TechnitiumLibrary.Net.Dns
                 else if (nextDSRecords.Count > 0)
                 {
                     //get next DNSKEY
-                    currentDnsKeyRecords = await GetDnsKeyForAsync(nextDSRecords, dnsClient, cache, udpPayloadSize, context, cancellationToken);
+                    currentDnsKeyRecords = await GetDnsKeyForAsync(nextDSRecords, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
                 }
                 else
                 {
@@ -3469,7 +3475,7 @@ namespace TechnitiumLibrary.Net.Dns
             return sepDnsKeyRecords;
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, ResolverContext context = null, CancellationToken cancellationToken = default)
+        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
             DnsQuestionRecord dnsKeyQuestion = new DnsQuestionRecord(lastDSRecord.Name, DnsResourceRecordType.DNSKEY, lastDSRecord.Class);
@@ -3482,7 +3488,10 @@ namespace TechnitiumLibrary.Net.Dns
             {
                 //cache response is trusted due to no CD & DO flags in request
                 if (!requireMldsa && (cacheDnsKeyResponse.Answer.Count > 0))
+                {
+                    mldsaRequirements[dnsKeyQuestion.Name] = false;
                     return cacheDnsKeyResponse.Answer; //found in cache
+                }
 
                 //bad cache response; continue to resolve DNSKEY
             }
@@ -3553,7 +3562,9 @@ namespace TechnitiumLibrary.Net.Dns
                 //validate signature for DNSKEY response
                 try
                 {
-                    await DnssecValidateSignatureAsync(dnsKeyResponse, sepDnsKeyRecords, null, context);
+                    //Use the proposed zone policy only within this DNSKEY authentication attempt.
+                    Dictionary<string, bool> dnsKeyRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [dnsKeyQuestion.Name] = requireMldsa };
+                    await DnssecValidateSignatureAsync(dnsKeyResponse, sepDnsKeyRecords, null, dnsKeyRequirements, context);
                 }
                 catch (DnsClientResponseDnssecValidationException ex)
                 {
@@ -3565,11 +3576,12 @@ namespace TechnitiumLibrary.Net.Dns
             }, false, context, cancellationToken);
 
             cache.CacheResponse(dnsKeyResponse);
+            mldsaRequirements[dnsKeyQuestion.Name] = requireMldsa;
 
             return dnsKeyResponse.Answer;
         }
 
-        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, ResolverContext context = null, CancellationToken cancellationToken = default)
+        private static async Task<IReadOnlyList<DnsResourceRecord>> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             string dnsKeyOwnerName = currentDnsKeyRecords[0].Name;
 
@@ -3606,7 +3618,7 @@ namespace TechnitiumLibrary.Net.Dns
                 _ = await dnsClient.InternalResolveAsync(dsRequest, async delegate (DnsDatagram dsResponse, CancellationToken cancellationToken1)
                 {
                     //validate signature for DS response
-                    await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, context);
+                    await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, mldsaRequirements, context);
 
                     Tuple<bool, IReadOnlyList<DnsResourceRecord>> tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
                     if (tupleDsRecords.Item1)
