@@ -3394,7 +3394,18 @@ namespace TechnitiumLibrary.Net.Dns
             return currentDnsKeyRecords;
         }
 
-        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, out bool tooManyKeyTagCollisions)
+        private static bool IsMldsaRequired(IReadOnlyList<DnsResourceRecord> dsRecords)
+        {
+            foreach (DnsResourceRecord record in dsRecords)
+            {
+                if (record.RDATA is DnsDSRecordData ds && (ds.Algorithm == DnssecAlgorithm.MLDSA44) && DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static List<DnsResourceRecord> FindDsMatchedDnsKeys(IReadOnlyList<DnsResourceRecord> dnsKeyRecords, IReadOnlyList<DnsResourceRecord> lastDSRecords, string ownerName, bool requireMldsa, out bool tooManyKeyTagCollisions)
         {
             //find valid DNSKEY using DS digest
             if (lastDSRecords.Count > 1)
@@ -3421,6 +3432,9 @@ namespace TechnitiumLibrary.Net.Dns
 
                 if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
                     continue; //cannot use revoked DNSKEY to validate the DNSKEY response
+
+                if (requireMldsa && (dnsKey.Algorithm != DnssecAlgorithm.MLDSA44))
+                    continue;
 
                 int maxKeyTagCollisions = KEY_TRAP_MAX_KEY_TAG_COLLISIONS;
 
@@ -3459,6 +3473,7 @@ namespace TechnitiumLibrary.Net.Dns
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
             DnsQuestionRecord dnsKeyQuestion = new DnsQuestionRecord(lastDSRecord.Name, DnsResourceRecordType.DNSKEY, lastDSRecord.Class);
+            bool requireMldsa = IsMldsaRequired(lastDSRecords);
 
             //query cache without CD & DO flags
             DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.None);
@@ -3466,7 +3481,7 @@ namespace TechnitiumLibrary.Net.Dns
             if (cacheDnsKeyResponse is not null)
             {
                 //cache response is trusted due to no CD & DO flags in request
-                if (cacheDnsKeyResponse.Answer.Count > 0)
+                if (!requireMldsa && (cacheDnsKeyResponse.Answer.Count > 0))
                     return cacheDnsKeyResponse.Answer; //found in cache
 
                 //bad cache response; continue to resolve DNSKEY
@@ -3498,7 +3513,7 @@ namespace TechnitiumLibrary.Net.Dns
                     }
                 }
 
-                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, out bool tooManyKeyTagCollisions);
+                List<DnsResourceRecord> sepDnsKeyRecords = FindDsMatchedDnsKeys(dnsKeyResponse.Answer, lastDSRecords, dnsKeyQuestion.Name, requireMldsa, out bool tooManyKeyTagCollisions);
 
                 if (sepDnsKeyRecords.Count == 0)
                 {
