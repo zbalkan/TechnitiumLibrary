@@ -287,9 +287,13 @@ internal static class ResolverPolicyQualification
                 DnsResourceRecord[] denial = [new(ChildZone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData("next.example.com", [DnsResourceRecordType.NS, DnsResourceRecordType.RRSIG, DnsResourceRecordType.NSEC]))];
                 DnsResourceRecord sig = Sign(denial, parent[strictSignature ? 0 : 1]);
                 Validate(denial, [sig], parent, Policy(strictSignature), true, authority: true);
+                // Negative DS cache responses require the parent SOA before the denial proof.
+                DnsResourceRecord[] soa = [new(Zone, DnsResourceRecordType.SOA, DnsClass.IN, Ttl, new DnsSOARecordData("ns.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, Ttl))];
+                DnsResourceRecord soaSig = Sign(soa, parent[0]);
+                Validate(soa, [soaSig], parent, Policy(true), true, authority: true);
                 DnsResourceRecord[] fresh = [Ds(Key(DnssecAlgorithm.MLDSA44, ChildZone), ChildZone)];
                 FixtureClient client = strictSignature ? new() : new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent[0])]));
-                ResponseCache cache = new(DSResponse(DnsResponseCode.NoError, authority: [.. denial, sig]));
+                ResponseCache cache = new(DSResponse(DnsResponseCode.NoError, authority: [.. soa, soaSig, .. denial, sig]));
                 IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, cache, true, new());
                 Require(strictSignature ? result is null && client.Requests == 0 : result is not null && result.Count == 1 && client.Requests == 1, "Incorrect denial authentication.");
                 Require(denial[0].DnssecStatus == DnssecStatus.Secure, "Original proof status mutated.");
