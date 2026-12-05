@@ -3638,6 +3638,70 @@ namespace TechnitiumLibrary.Net.Dns
             return dnsKeyResponse.Answer;
         }
 
+        private static async Task<Tuple<bool, IReadOnlyList<DnsResourceRecord>>> AuthenticateStrictDSResponseAsync(DnsDatagram response, DnsQuestionRecord question, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, ResolverContext context)
+        {
+            //Only the currently authenticated parent zone may authenticate its delegation evidence.
+            Dictionary<string, bool> parentPolicy = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [currentDnsKeyRecords[0].Name] = true };
+            await DnssecValidateSignatureAsync(response, currentDnsKeyRecords, null, parentPolicy, context);
+
+            bool hasDenial = false;
+            foreach (DnsResourceRecord record in response.Authority)
+            {
+                if ((record.Type == DnsResourceRecordType.NSEC) || (record.Type == DnsResourceRecordType.NSEC3))
+                {
+                    if ((record.Class != question.Class) || (record.DnssecStatus != DnssecStatus.Secure))
+                        return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(false, null);
+
+                    hasDenial = true;
+                }
+            }
+
+            //A response code alone cannot establish authenticated absence of a delegation.
+            if (response.RCODE == DnsResponseCode.NxDomain)
+            {
+                if (!hasDenial)
+                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(false, null);
+
+                DnssecProofOfNonExistence proof = await GetValidatedProofOfNonExistenceAsync(response, question.Name, DnsResourceRecordType.DS, context);
+                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(proof == DnssecProofOfNonExistence.NxDomain || proof == DnssecProofOfNonExistence.OptOut, null);
+            }
+
+            bool hasAnswer = false;
+            foreach (DnsResourceRecord record in response.Answer)
+            {
+                if (((record.Type == DnsResourceRecordType.DS) || (record.Type == DnsResourceRecordType.CNAME)) && record.Name.Equals(question.Name, StringComparison.OrdinalIgnoreCase))
+                {
+                    if ((record.Class != question.Class) || (record.DnssecStatus != DnssecStatus.Secure))
+                        return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(false, null);
+
+                    hasAnswer = true;
+                }
+            }
+
+            if (!hasAnswer && !hasDenial)
+                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(false, null);
+
+            return await TryGetDSFromResponseAsync(response, question.Name, context);
+        }
+
+        private static DnsDatagram CopyDSResponseForValidation(DnsDatagram response, DnsQuestionRecord question)
+        {
+            static List<DnsResourceRecord> CopyRecords(IReadOnlyList<DnsResourceRecord> records)
+            {
+                List<DnsResourceRecord> copies = new List<DnsResourceRecord>(records.Count);
+                foreach (DnsResourceRecord record in records)
+                {
+                    DnsResourceRecord copy = record.CloneAs(record.Type);
+                    copy.SetDnssecStatus(DnssecStatus.Unknown, true);
+                    copies.Add(copy);
+                }
+
+                return copies;
+            }
+
+            return new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, response.RCODE, [question], CopyRecords(response.Answer), CopyRecords(response.Authority));
+        }
+
         private static async Task<IReadOnlyList<DnsResourceRecord>> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             string dnsKeyOwnerName = currentDnsKeyRecords[0].Name;
@@ -3646,14 +3710,32 @@ namespace TechnitiumLibrary.Net.Dns
                 throw new InvalidOperationException();
 
             DnsQuestionRecord dsQuestion = new DnsQuestionRecord(ownerName, DnsResourceRecordType.DS, @class);
+            bool requireMldsa = mldsaRequirements.TryGetValue(dnsKeyOwnerName, out bool strictParent) && strictParent;
 
             //query cache with no CD flag to not get response from "bad cache" and DO flag to get DNSSEC records for correctly reading DS from response
             DnsDatagram cacheDSRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dsQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK);
             DnsDatagram cacheDSResponse = await QueryCacheAsync(cache, cacheDSRequest);
             if (cacheDSResponse is not null)
             {
-                Tuple<bool, IReadOnlyList<DnsResourceRecord>> tupleCacheDSRecords = await TryGetDSFromResponseAsync(cacheDSResponse, ownerName, context);
-                if (tupleCacheDSRecords.Item1)
+                Tuple<bool, IReadOnlyList<DnsResourceRecord>> tupleCacheDSRecords = null;
+                if (requireMldsa)
+                {
+                    cacheDSResponse = CopyDSResponseForValidation(cacheDSResponse, dsQuestion);
+                    try
+                    {
+                        tupleCacheDSRecords = await AuthenticateStrictDSResponseAsync(cacheDSResponse, dsQuestion, currentDnsKeyRecords, context);
+                    }
+                    catch (DnsClientResponseDnssecValidationException)
+                    {
+                        //Insufficient cached evidence; resolve normally with the same resource limits.
+                    }
+                }
+                else
+                {
+                    tupleCacheDSRecords = await TryGetDSFromResponseAsync(cacheDSResponse, ownerName, context);
+                }
+
+                if ((tupleCacheDSRecords is not null) && tupleCacheDSRecords.Item1)
                 {
                     IReadOnlyList<DnsResourceRecord> cacheDSRecords = tupleCacheDSRecords.Item2;
 
@@ -3674,10 +3756,17 @@ namespace TechnitiumLibrary.Net.Dns
             {
                 _ = await dnsClient.InternalResolveAsync(dsRequest, async delegate (DnsDatagram dsResponse, CancellationToken cancellationToken1)
                 {
-                    //validate signature for DS response
-                    await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, mldsaRequirements, context);
-
-                    Tuple<bool, IReadOnlyList<DnsResourceRecord>> tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
+                    Tuple<bool, IReadOnlyList<DnsResourceRecord>> tupleDsRecords;
+                    if (requireMldsa)
+                    {
+                        tupleDsRecords = await AuthenticateStrictDSResponseAsync(dsResponse, dsQuestion, currentDnsKeyRecords, context);
+                    }
+                    else
+                    {
+                        //validate signature for DS response
+                        await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, mldsaRequirements, context);
+                        tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
+                    }
                     if (tupleDsRecords.Item1)
                     {
                         dsRecords = tupleDsRecords.Item2;

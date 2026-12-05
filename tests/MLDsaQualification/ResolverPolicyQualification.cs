@@ -127,8 +127,8 @@ internal static class ResolverPolicyQualification
         {
             Requests++;
             if (_response is null)
-                throw new InvalidOperationException("Unexpected network DNSKEY retrieval.");
-            Require(request.Question[0].Type == DnsResourceRecordType.DNSKEY && request.DnssecOk, "Unexpected network query.");
+                throw new InvalidOperationException("Unexpected network retrieval.");
+            Require(request.Question[0].Type == _response.Question[0].Type && request.Question[0].Name == _response.Question[0].Name && request.DnssecOk, "Unexpected network query.");
             return getValidatedResponseAsync(_response, cancellationToken);
         }
     }
@@ -227,9 +227,114 @@ internal static class ResolverPolicyQualification
         });
     }
 
+    private const string ChildZone = "child.example.com";
+
+    private sealed class ResponseCache : IDnsCache
+    {
+        private readonly DnsDatagram _response;
+        internal ResponseCache(DnsDatagram response) { _response = response; }
+        public Task<DnsDatagram> QueryAsync(DnsDatagram request, bool serveStale = false, bool findClosestNameServers = false, bool resetExpiry = false)
+            => Task.FromResult(_response);
+        public void CacheResponse(DnsDatagram response, bool isDnssecBadCache = false, string zoneCut = null) { }
+    }
+
+    private static DnsDatagram DSResponse(DnsResponseCode code, DnsResourceRecord[] answer = null, DnsResourceRecord[] authority = null)
+        => new(0, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, code, [new DnsQuestionRecord(ChildZone, DnsResourceRecordType.DS, DnsClass.IN)], answer, authority);
+
+    private static IReadOnlyList<DnsResourceRecord> RetrieveDS(DnsResourceRecord[] parentKeys, FixtureClient client, IDnsCache cache, bool strict, DnsClient.ResolverContext context)
+    {
+        MethodInfo method = typeof(DnsClient).GetMethod("GetDSForAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        return ((Task<IReadOnlyList<DnsResourceRecord>>)method.Invoke(null, [ChildZone, DnsClass.IN, parentKeys, client, cache, (ushort)1232, DSResponse(DnsResponseCode.NoError), Policy(strict), context, CancellationToken.None])!).GetAwaiter().GetResult();
+    }
+
+    private static void DSCacheQualification(Action<string, Action> check)
+    {
+        check("DS cache: strict parent reauthenticates positive DS without retrieval", () =>
+        {
+            DnsResourceRecord[] parent = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord[] records = [Ds(Key(DnssecAlgorithm.ED25519, ChildZone), ChildZone)];
+            DnsResourceRecord sig = Sign(records, parent[0]);
+            Validate(records, [sig], parent, Policy(true), true);
+            DnsCache cache = new();
+            cache.CacheResponse(DSResponse(DnsResponseCode.NoError, [.. records, sig]));
+            FixtureClient client = new();
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, cache, true, context);
+            Require(result.Count == 1 && result[0].DnssecStatus == DnssecStatus.Secure && !ReferenceEquals(result[0], records[0]) && client.Requests == 0, "Strict cache hit not authenticated in isolation.");
+            Require(context.MaxCryptoValidations == before - 1 && records[0].DnssecStatus == DnssecStatus.Secure, "Cache accounting or isolation failed.");
+        });
+
+        check("DS cache: classical authentication cannot establish strict parent trust", () =>
+        {
+            DnsResourceRecord[] parent = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord[] old = [Ds(Key(DnssecAlgorithm.ED25519, ChildZone), ChildZone)];
+            DnsResourceRecord sig = Sign(old, parent[1]);
+            Validate(old, [sig], parent, Policy(false), true);
+            DnsCache cache = new();
+            cache.CacheResponse(DSResponse(DnsResponseCode.NoError, [.. old, sig]));
+            DnsResourceRecord[] fresh = [Ds(Key(DnssecAlgorithm.MLDSA44, ChildZone), ChildZone)];
+            FixtureClient client = new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent[0])]));
+            IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, cache, true, new());
+            Require(client.Requests == 1 && result.Count == 1 && ((DnsDSRecordData)result[0].RDATA).Algorithm == DnssecAlgorithm.MLDSA44 && old[0].DnssecStatus == DnssecStatus.Secure, "Classically authenticated DS reused or original status changed.");
+        });
+
+        foreach (bool strictSignature in new[] { true, false })
+        {
+            check(strictSignature ? "DS cache: ML-DSA authenticated NSEC permits insecure delegation" : "DS cache: classical NSEC cannot establish insecure delegation under strict policy", () =>
+            {
+                DnsResourceRecord[] parent = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+                DnsResourceRecord[] denial = [new(ChildZone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData("next.example.com", [DnsResourceRecordType.NS, DnsResourceRecordType.RRSIG, DnsResourceRecordType.NSEC]))];
+                DnsResourceRecord sig = Sign(denial, parent[strictSignature ? 0 : 1]);
+                Validate(denial, [sig], parent, Policy(strictSignature), true, authority: true);
+                DnsResourceRecord[] fresh = [Ds(Key(DnssecAlgorithm.MLDSA44, ChildZone), ChildZone)];
+                FixtureClient client = strictSignature ? new() : new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent[0])]));
+                ResponseCache cache = new(DSResponse(DnsResponseCode.NoError, authority: [.. denial, sig]));
+                IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, cache, true, new());
+                Require(strictSignature ? result is null && client.Requests == 0 : result is not null && result.Count == 1 && client.Requests == 1, "Incorrect denial authentication.");
+                Require(denial[0].DnssecStatus == DnssecStatus.Secure, "Original proof status mutated.");
+            });
+        }
+
+        check("DS cache: bare NXDOMAIN cannot disable strict validation", () =>
+        {
+            DnsResourceRecord[] parent = [Key(DnssecAlgorithm.MLDSA44)];
+            DnsResourceRecord[] fresh = [Ds(Key(DnssecAlgorithm.MLDSA44, ChildZone), ChildZone)];
+            FixtureClient client = new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent[0])]));
+            IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, new ResponseCache(DSResponse(DnsResponseCode.NxDomain)), true, new());
+            Require(client.Requests == 1 && result.Count == 1, "Bare cached NXDOMAIN disabled validation.");
+        });
+
+        check("DS network: bare NXDOMAIN cannot disable strict validation", () =>
+        {
+            DnsResourceRecord[] parent = [Key(DnssecAlgorithm.MLDSA44)];
+            FixtureClient client = new(DSResponse(DnsResponseCode.NxDomain));
+            bool rejected = false;
+            try { _ = RetrieveDS(parent, client, new ResponseCache(null), true, new()); }
+            catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
+            Require(rejected && client.Requests == 1, "Bare network NXDOMAIN disabled validation.");
+        });
+
+        check("DS cache: classical parent path remains unchanged", () =>
+        {
+            DnsResourceRecord[] parent = [Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord[] records = [Ds(Key(DnssecAlgorithm.ED25519, ChildZone), ChildZone)];
+            DnsResourceRecord sig = Sign(records, parent[0]);
+            Validate(records, [sig], parent, Policy(false), true);
+            DnsCache cache = new();
+            cache.CacheResponse(DSResponse(DnsResponseCode.NoError, [.. records, sig]));
+            FixtureClient client = new();
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            IReadOnlyList<DnsResourceRecord> result = RetrieveDS(parent, client, cache, false, context);
+            Require(result.Count == 1 && result[0].DnssecStatus == DnssecStatus.Secure && client.Requests == 0 && context.MaxCryptoValidations == before, "Classical DS cache path changed.");
+        });
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
+        DSCacheQualification(check);
 
         check("Policy: authenticated DS input eligibility", () =>
         {
