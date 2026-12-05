@@ -113,8 +113,124 @@ internal static class ResolverPolicyQualification
     private static DnsResourceRecord[] Mx()
         => [new(Zone, DnsResourceRecordType.MX, DnsClass.IN, Ttl, new DnsMXRecordData(10, "mail.example.com"))];
 
+    private sealed class FixtureClient : DnsClient
+    {
+        private readonly DnsDatagram _response;
+        internal int Requests { get; private set; }
+
+        internal FixtureClient(DnsDatagram response = null) : base(System.Net.IPAddress.Loopback)
+        {
+            _response = response;
+        }
+
+        protected override Task<DnsDatagram> InternalResolveAsync(DnsDatagram request, Func<DnsDatagram, CancellationToken, Task<DnsDatagram>> getValidatedResponseAsync = null, bool doNotReorderNameServers = false, ResolverContext context = null, CancellationToken cancellationToken = default)
+        {
+            Requests++;
+            if (_response is null)
+                throw new InvalidOperationException("Unexpected network DNSKEY retrieval.");
+            Require(request.Question[0].Type == DnsResourceRecordType.DNSKEY && request.DnssecOk, "Unexpected network query.");
+            return getValidatedResponseAsync(_response, cancellationToken);
+        }
+    }
+
+    private static DnsDatagram KeyResponse(DnsResourceRecord[] keys, params DnsResourceRecord[] signatures)
+        => new(0, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError,
+            [new DnsQuestionRecord(Zone, DnsResourceRecordType.DNSKEY, DnsClass.IN)], [.. keys, .. signatures]);
+
+    private static IReadOnlyList<DnsResourceRecord> RetrieveKeys(DnsResourceRecord[] ds, FixtureClient client, IDnsCache cache, Dictionary<string, bool> policy, DnsClient.ResolverContext context)
+    {
+        MethodInfo method = typeof(DnsClient).GetMethod("GetDnsKeyForAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+        return ((Task<IReadOnlyList<DnsResourceRecord>>)method.Invoke(null, [ds, client, cache, (ushort)1232, policy, context, CancellationToken.None])!).GetAwaiter().GetResult();
+    }
+
+    private static void CacheQualification(Action<string, Action> check)
+    {
+        check("DNSKEY cache: strict authenticated RRset is reused without network", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord sig = Sign(keys, keys[0]);
+            Validate(keys, [sig], keys, Policy(true), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(keys, sig));
+            FixtureClient client = new();
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            for (int i = 0; i < 2; i++)
+            {
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+                IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(keys[0]), Ds(keys[1])], client, cache, policy, context);
+                Require(result.Count(r => r.Type == DnsResourceRecordType.DNSKEY) == 2 && result.Where(r => r.Type == DnsResourceRecordType.DNSKEY).All(r => r.DnssecStatus == DnssecStatus.Secure), "Incomplete or unauthenticated DNSKEY RRset.");
+                Require(policy.TryGetValue(Zone, out bool strict) && strict && client.Requests == 0, "Cache hit did not publish strict policy or triggered retrieval.");
+                Require(!result.Any(r => keys.Any(k => ReferenceEquals(k, r))), "Reauthentication returned shared cache records.");
+            }
+            Require(context.MaxCryptoValidations == before - 2 && keys.All(k => k.DnssecStatus == DnssecStatus.Secure), "Incorrect accounting or original cache state changed.");
+        });
+
+        foreach (bool invalidMl in new[] { false, true })
+        {
+            check(invalidMl ? "DNSKEY cache: invalid ML-DSA cannot reuse classical Secure status" : "DNSKEY cache: missing ML-DSA signature triggers retrieval", () =>
+            {
+                DnsResourceRecord[] oldKeys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+                DnsResourceRecord[] oldSignatures = invalidMl ? [Sign(oldKeys, oldKeys[1]), Sign(oldKeys, oldKeys[0], true)] : [Sign(oldKeys, oldKeys[1])];
+                Validate(oldKeys, oldSignatures, oldKeys, Policy(false), true);
+                DnssecStatus[] statuses = oldKeys.Concat(oldSignatures).Select(r => r.DnssecStatus).ToArray();
+                DnsCache cache = new();
+                cache.CacheResponse(KeyResponse(oldKeys, oldSignatures));
+                DnsResourceRecord[] freshKeys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+                FixtureClient client = new(KeyResponse(freshKeys, Sign(freshKeys, freshKeys[0])));
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+                DnsClient.ResolverContext context = new();
+                int before = context.MaxCryptoFailures;
+                IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(oldKeys[0]), Ds(oldKeys[1])], client, cache, policy, context);
+                Require(client.Requests == 1 && policy[Zone] && result.Any(r => ReferenceEquals(r, freshKeys[0])), "Expected authenticated network fallback.");
+                Require(oldKeys.Concat(oldSignatures).Select(r => r.DnssecStatus).SequenceEqual(statuses), "Failed reauthentication mutated original cache records.");
+                Require(context.MaxCryptoFailures == before - (invalidMl ? 1 : 0), "Cache failure did not use shared accounting.");
+            });
+        }
+
+        check("DNSKEY cache: failed fallback cannot publish strict policy", () =>
+        {
+            DnsResourceRecord[] oldKeys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord oldSig = Sign(oldKeys, oldKeys[1]);
+            Validate(oldKeys, [oldSig], oldKeys, Policy(false), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(oldKeys, oldSig));
+            DnsResourceRecord[] freshKeys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            FixtureClient client = new(KeyResponse(freshKeys, Sign(freshKeys, freshKeys[1])));
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            bool rejected = false;
+            try
+            {
+                _ = RetrieveKeys([Ds(oldKeys[0]), Ds(oldKeys[1])], client, cache, policy, new());
+            }
+            catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException")
+            {
+                rejected = true;
+            }
+            Require(rejected && client.Requests == 1 && !policy.ContainsKey(Zone), "Failed authentication established policy or failed to retrieve.");
+            Require(oldKeys.All(r => r.DnssecStatus == DnssecStatus.Secure), "Original cache authentication state changed.");
+        });
+
+        check("DNSKEY cache: classical path remains unchanged", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord sig = Sign(keys, keys[0]);
+            Validate(keys, [sig], keys, Policy(false), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(keys, sig));
+            FixtureClient client = new();
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(keys[0])], client, cache, policy, context);
+            Require(result.Count == 1 && result[0].DnssecStatus == DnssecStatus.Secure && !policy[Zone] && client.Requests == 0 && context.MaxCryptoValidations == before, "Classical cache behaviour changed.");
+        });
+    }
+
     internal static void Run(Action<string, Action> check)
     {
+        CacheQualification(check);
+
         check("Policy: authenticated DS input eligibility", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);

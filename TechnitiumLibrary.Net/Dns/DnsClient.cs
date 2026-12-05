@@ -3475,19 +3475,78 @@ namespace TechnitiumLibrary.Net.Dns
             return sepDnsKeyRecords;
         }
 
+        private static Task ValidateDnsKeySignaturesAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> matchedKeys, string ownerName, bool requireMldsa, ResolverContext context)
+        {
+            //Use the proposed zone policy only within this DNSKEY authentication attempt.
+            Dictionary<string, bool> dnsKeyRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [ownerName] = requireMldsa };
+            return DnssecValidateSignatureAsync(response, matchedKeys, null, dnsKeyRequirements, context);
+        }
+
+        private static async Task<IReadOnlyList<DnsResourceRecord>> TryAuthenticateCachedDnsKeysAsync(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dsRecords, DnsQuestionRecord question, ResolverContext context)
+        {
+            if (response.RCODE != DnsResponseCode.NoError)
+                return null;
+
+            //Revalidate only the requested DNSKEY RRset. Cache records may be shared with other resolutions.
+            List<DnsResourceRecord> answer = new List<DnsResourceRecord>(response.Answer.Count);
+            foreach (DnsResourceRecord record in response.Answer)
+            {
+                if (!record.Name.Equals(question.Name, StringComparison.OrdinalIgnoreCase) || (record.Class != question.Class))
+                    continue;
+
+                if ((record.Type != DnsResourceRecordType.DNSKEY) && ((record.Type != DnsResourceRecordType.RRSIG) || ((record.RDATA as DnsRRSIGRecordData).TypeCovered != DnsResourceRecordType.DNSKEY)))
+                    continue;
+
+                DnsResourceRecord copy = record.CloneAs(record.Type);
+                copy.SetDnssecStatus(DnssecStatus.Unknown, true);
+                answer.Add(copy);
+            }
+
+            List<DnsResourceRecord> matchedKeys = FindDsMatchedDnsKeys(answer, dsRecords, question.Name, question.Class, true, out _);
+            if (matchedKeys.Count == 0)
+                return null;
+
+            //A fresh datagram keeps validation diagnostics separate from the cache response.
+            DnsDatagram candidate = new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError, [question], answer);
+            try
+            {
+                await ValidateDnsKeySignaturesAsync(candidate, matchedKeys, question.Name, true, context);
+            }
+            catch (DnsClientResponseDnssecValidationException)
+            {
+                return null; //resolve normally when cached authentication evidence is insufficient
+            }
+
+            foreach (DnsResourceRecord record in answer)
+            {
+                if ((record.Type == DnsResourceRecordType.DNSKEY) && (record.DnssecStatus != DnssecStatus.Secure))
+                    return null;
+            }
+
+            return answer;
+        }
+
         private static async Task<IReadOnlyList<DnsResourceRecord>> GetDnsKeyForAsync(IReadOnlyList<DnsResourceRecord> lastDSRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             DnsResourceRecord lastDSRecord = lastDSRecords[0];
             DnsQuestionRecord dnsKeyQuestion = new DnsQuestionRecord(lastDSRecord.Name, DnsResourceRecordType.DNSKEY, lastDSRecord.Class);
             bool requireMldsa = IsMldsaRequired(lastDSRecords, dnsKeyQuestion.Name, dnsKeyQuestion.Class);
 
-            //query cache without CD & DO flags
-            DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, EDnsHeaderFlags.None);
+            //Query cache without CD; request DNSSEC records when strict authentication is required.
+            DnsDatagram cacheDnsKeyRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false, DnsResponseCode.NoError, [dnsKeyQuestion], null, null, null, udpPayloadSize, requireMldsa ? EDnsHeaderFlags.DNSSEC_OK : EDnsHeaderFlags.None);
             DnsDatagram cacheDnsKeyResponse = await QueryCacheAsync(cache, cacheDnsKeyRequest);
             if (cacheDnsKeyResponse is not null)
             {
-                //cache response is trusted due to no CD & DO flags in request
-                if (!requireMldsa && (cacheDnsKeyResponse.Answer.Count > 0))
+                if (requireMldsa)
+                {
+                    IReadOnlyList<DnsResourceRecord> authenticatedKeys = await TryAuthenticateCachedDnsKeysAsync(cacheDnsKeyResponse, lastDSRecords, dnsKeyQuestion, context);
+                    if (authenticatedKeys is not null)
+                    {
+                        mldsaRequirements[dnsKeyQuestion.Name] = true;
+                        return authenticatedKeys;
+                    }
+                }
+                else if (cacheDnsKeyResponse.Answer.Count > 0)
                 {
                     mldsaRequirements[dnsKeyQuestion.Name] = false;
                     return cacheDnsKeyResponse.Answer; //found in cache
@@ -3562,9 +3621,7 @@ namespace TechnitiumLibrary.Net.Dns
                 //validate signature for DNSKEY response
                 try
                 {
-                    //Use the proposed zone policy only within this DNSKEY authentication attempt.
-                    Dictionary<string, bool> dnsKeyRequirements = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase) { [dnsKeyQuestion.Name] = requireMldsa };
-                    await DnssecValidateSignatureAsync(dnsKeyResponse, sepDnsKeyRecords, null, dnsKeyRequirements, context);
+                    await ValidateDnsKeySignaturesAsync(dnsKeyResponse, sepDnsKeyRecords, dnsKeyQuestion.Name, requireMldsa, context);
                 }
                 catch (DnsClientResponseDnssecValidationException ex)
                 {
