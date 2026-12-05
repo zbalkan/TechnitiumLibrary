@@ -1,0 +1,240 @@
+using System.Reflection;
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+using TechnitiumLibrary.Net.Dns;
+using TechnitiumLibrary.Net.Dns.Dnssec;
+using TechnitiumLibrary.Net.Dns.ResourceRecords;
+
+internal static class ResolverPolicyQualification
+{
+    private const string Zone = "example.com";
+    private const uint Ttl = 3600;
+    private static readonly uint Now = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+    private static readonly MLDsaPrivateKeyParameters Mldsa = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_44, Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
+    private static readonly Ed25519PrivateKeyParameters Ed = new Ed25519PrivateKeyParameters(Enumerable.Range(32, 32).Select(i => (byte)i).ToArray(), 0);
+
+    // Invoke the existing private resolver algorithms without adding production test hooks.
+    private static readonly MethodInfo RequiresMethod = typeof(DnsClient).GetMethod("IsMldsaRequired", BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo MatchMethod = typeof(DnsClient).GetMethod("FindDsMatchedDnsKeys", BindingFlags.NonPublic | BindingFlags.Static)!;
+    private static readonly MethodInfo ValidateMethod = typeof(DnsClient).GetMethod("DnssecValidateSignatureAsync", BindingFlags.NonPublic | BindingFlags.Static, null,
+        [typeof(DnsDatagram), typeof(IReadOnlyList<DnsResourceRecord>), typeof(IReadOnlyList<string>), typeof(Dictionary<string, bool>), typeof(DnsClient.ResolverContext)], null)!;
+
+    private static void Require(bool condition, string message)
+    {
+        if (!condition)
+            throw new InvalidOperationException(message);
+    }
+
+    private static DnsResourceRecord Key(DnssecAlgorithm algorithm, string zone = Zone, DnsClass cls = DnsClass.IN, DnsDnsKeyFlag flags = DnsDnsKeyFlag.ZoneKey)
+    {
+        byte[] raw = algorithm == DnssecAlgorithm.MLDSA44 ? Mldsa.GetPublicKeyEncoded() : Ed.GeneratePublicKey().GetEncoded();
+        return new DnsResourceRecord(zone, DnsResourceRecordType.DNSKEY, cls, Ttl, new DnsDNSKEYRecordData(flags, 3, algorithm, DnssecPublicKey.Parse(algorithm, raw)));
+    }
+
+    private static DnsResourceRecord Ds(DnsResourceRecord key, string owner = Zone, DnsClass cls = DnsClass.IN)
+        => new(owner, DnsResourceRecordType.DS, cls, Ttl, ((DnsDNSKEYRecordData)key.RDATA).CreateDS(owner, DnssecDigestType.SHA256));
+
+    private static DnsResourceRecord UnsupportedDigestDs(DnsResourceRecord key)
+    {
+        DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
+        return new(Zone, DnsResourceRecordType.DS, DnsClass.IN, Ttl, new DnsDSRecordData(data.ComputedKeyTag, data.Algorithm, (DnssecDigestType)250, new byte[32]));
+    }
+
+    private static bool Requires(IReadOnlyList<DnsResourceRecord> records)
+        => (bool)RequiresMethod.Invoke(null, [records, Zone, DnsClass.IN])!;
+
+    private static List<DnsResourceRecord> Match(IReadOnlyList<DnsResourceRecord> keys, IReadOnlyList<DnsResourceRecord> ds, out bool collisions)
+    {
+        object?[] args = [keys, ds, Zone, DnsClass.IN, Requires(ds), false];
+        List<DnsResourceRecord> result = (List<DnsResourceRecord>)MatchMethod.Invoke(null, args)!;
+        collisions = (bool)args[5]!;
+        return result;
+    }
+
+    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false)
+    {
+        DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
+        DnsResourceRecord first = rrset[0];
+        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
+        Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), rrset, out byte[] input, out _), "Fixture canonicalisation failed.");
+        byte[] signature;
+        if (data.Algorithm == DnssecAlgorithm.MLDSA44)
+        {
+            MLDsaSigner signer = new(MLDsaParameters.ml_dsa_44, true);
+            signer.Init(true, Mldsa);
+            signer.BlockUpdate(input, 0, input.Length);
+            signature = signer.GenerateSignature();
+        }
+        else
+        {
+            Ed25519Signer signer = new();
+            signer.Init(true, Ed);
+            signer.BlockUpdate(input, 0, input.Length);
+            signature = signer.GenerateSignature();
+        }
+        if (corrupt)
+            signature[0] ^= 1;
+        return new(first.Name, DnsResourceRecordType.RRSIG, first.Class, Ttl, Header(signature));
+    }
+
+    private static void Validate(DnsResourceRecord[] rrset, DnsResourceRecord[] signatures, IReadOnlyList<DnsResourceRecord> keys, Dictionary<string, bool> policy, bool secure, DnsClient.ResolverContext? context = null, bool authority = false)
+    {
+        DnsResourceRecord[] records = [.. rrset, .. signatures];
+        DnsDatagram response = new(0, true, DnsOpcode.StandardQuery, true, false, false, false, false, false, DnsResponseCode.NoError,
+            [new DnsQuestionRecord(rrset[0].Name, rrset[0].Type, rrset[0].Class)], authority ? null : records, authority ? records : null);
+        bool rejected = false;
+        try
+        {
+            ((Task)ValidateMethod.Invoke(null, [response, keys, null, policy, context])!).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException")
+        {
+            rejected = true;
+        }
+
+        Require(rejected != secure, secure ? "Expected successful validation." : "Expected DNSSEC validation exception.");
+        Require(rrset.All(r => r.DnssecStatus == (secure ? DnssecStatus.Secure : DnssecStatus.Bogus)), "Unexpected RRset authentication status.");
+    }
+
+    private static Dictionary<string, bool> Policy(bool strict)
+        => new(StringComparer.OrdinalIgnoreCase) { [Zone.ToUpperInvariant()] = strict };
+
+    private static DnsResourceRecord[] Mx()
+        => [new(Zone, DnsResourceRecordType.MX, DnsClass.IN, Ttl, new DnsMXRecordData(10, "mail.example.com"))];
+
+    internal static void Run(Action<string, Action> check)
+    {
+        check("Policy: authenticated DS input eligibility", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+            Require(Requires([Ds(ml)]), "ML-DSA DS did not activate policy.");
+            Require(Requires([Ds(ed), Ds(ml, "EXAMPLE.COM")]), "Mixed DS did not activate policy.");
+            Require(!Requires([Ds(ed)]), "Classical DS activated ML-DSA policy.");
+            Require(!Requires([Ds(ed), UnsupportedDigestDs(ml)]), "Unsupported digest activated policy.");
+            Require(!Requires([Ds(ml, "other.example.com")]), "Unrelated owner activated policy.");
+            Require(!Requires([Ds(ml, cls: DnsClass.CH)]), "Unrelated class activated policy.");
+        });
+
+        check("DS matching: strict and classical selection", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+            Require(Match([ed, ml], [Ds(ed), Ds(ml)], out _).SequenceEqual([ml]), "Strict policy selected wrong keys.");
+            Require(Match([ml, ed], [Ds(ed)], out _).SequenceEqual([ed]), "Classical DS selected wrong keys.");
+            Require(Match([ed, ml], [Ds(ed), UnsupportedDigestDs(ml)], out _).SequenceEqual([ed]), "Unsupported digest changed selection.");
+            Require(Match([ed], [Ds(ed), Ds(ml)], out _).Count == 0, "Strict policy fell back to classical key.");
+        });
+
+        check("DS matching: key identity and revocation", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord revoked = Key(DnssecAlgorithm.MLDSA44, flags: DnsDnsKeyFlag.ZoneKey | DnsDnsKeyFlag.Revoke);
+            Require(Match([Key(DnssecAlgorithm.MLDSA44, "other.example.com"), Key(DnssecAlgorithm.MLDSA44, cls: DnsClass.CH), revoked, ml], [Ds(ml), Ds(revoked)], out _).SequenceEqual([ml]), "Wrong-owner, wrong-class or revoked key selected.");
+        });
+
+        check("DS matching: existing collision limit", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)ml.RDATA;
+            DnsResourceRecord[] wrong = Enumerable.Range(1, 4).Select(i => new DnsResourceRecord(Zone, DnsResourceRecordType.DS, DnsClass.IN, Ttl,
+                new DnsDSRecordData(data.ComputedKeyTag, data.Algorithm, DnssecDigestType.SHA256, Enumerable.Repeat((byte)i, 32).ToArray()))).ToArray();
+            Require(Match([ml], wrong, out bool collisions).Count == 0 && collisions, "Collision limit not reported.");
+        });
+
+        foreach (var scenario in new (string Name, bool Strict, bool Ml, bool Ed, bool CorruptMl, bool Secure)[]
+        {
+            ("strict ML-DSA only", true, true, false, false, true),
+            ("strict classical only", true, false, true, false, false),
+            ("strict mixed valid", true, true, true, false, true),
+            ("strict invalid ML-DSA with valid classical", true, true, true, true, false),
+            ("classical policy valid classical", false, false, true, false, true),
+            ("classical policy invalid ML-DSA with valid classical", false, true, true, true, true)
+        })
+        {
+            check("RRset policy: " + scenario.Name, () =>
+            {
+                DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord[] records = Mx();
+                List<DnsResourceRecord> signatures = [];
+                if (scenario.Ed) signatures.Add(Sign(records, ed));
+                if (scenario.Ml) signatures.Add(Sign(records, ml, scenario.CorruptMl));
+                Validate(records, signatures.ToArray(), [ml, ed], Policy(scenario.Strict), scenario.Secure);
+            });
+        }
+
+        check("DNSKEY RRset: strict DS does not accept classical signature", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            List<DnsResourceRecord> matched = Match(keys, [Ds(keys[0]), Ds(keys[1])], out _);
+            Validate(keys, [Sign(keys, keys[1])], matched, Policy(true), false);
+        });
+
+        check("DNSKEY RRset: strict DS accepts ML-DSA signature", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            List<DnsResourceRecord> matched = Match(keys, [Ds(keys[0]), Ds(keys[1])], out _);
+            Validate(keys, [Sign(keys, keys[0])], matched, Policy(true), true);
+        });
+
+        check("DNSKEY RRset: classical DS accepts classical signature with ML-DSA key present", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            List<DnsResourceRecord> matched = Match(keys, [Ds(keys[1])], out _);
+            Validate(keys, [Sign(keys, keys[1])], matched, Policy(false), true);
+        });
+
+        check("Parent-side DS: strict parent policy takes precedence over classical child policy", () =>
+        {
+            const string child = "child.example.com";
+            DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord[] records = [Ds(Key(DnssecAlgorithm.ED25519, child), child)];
+            Dictionary<string, bool> policy = Policy(true);
+            policy[child] = false;
+            Validate(records, [Sign(records, parent)], [parent], policy, false, authority: true);
+        });
+
+        check("Parent-side DS: accepted ML-DSA signature despite classical child policy", () =>
+        {
+            const string child = "child.example.com";
+            DnsResourceRecord parent = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord[] records = [Ds(Key(DnssecAlgorithm.ED25519, child), child)];
+            Dictionary<string, bool> policy = Policy(true);
+            policy[child] = false;
+            Validate(records, [Sign(records, parent)], [parent], policy, true, authority: true);
+        });
+
+        check("RRset policy: unknown signer policy does not permit fallback", () =>
+        {
+            DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord[] records = Mx();
+            Validate(records, [Sign(records, ed)], [ed], new(StringComparer.OrdinalIgnoreCase), false);
+        });
+
+        check("Resource accounting: policy-filtered signatures consume no verification budget", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord[] records = Mx();
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            Validate(records, [Sign(records, ed), Sign(records, ml)], [ml, ed], Policy(true), true, context);
+            Require(context.MaxCryptoValidations == before - 1, "Filtered signature consumed a validation slot.");
+        });
+
+        check("Resource accounting: invalid ML-DSA consumes shared failure budget", () =>
+        {
+            DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+            DnsClient.ResolverContext context = new();
+            int failures = context.MaxCryptoFailures;
+            int validations = context.MaxCryptoValidations;
+            for (int i = 0; i < 2; i++)
+            {
+                DnsResourceRecord[] records = Mx();
+                Validate(records, [Sign(records, ml, true)], [ml], Policy(true), false, context);
+            }
+            Require(context.MaxCryptoFailures == failures - 2 && context.MaxCryptoValidations == validations - 2, "Shared counters did not accumulate across validations.");
+        });
+    }
+}

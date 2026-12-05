@@ -202,5 +202,7 @@ Check("RRSIG wire round trip", () =>
     Require(stream.Position == stream.Length, "RRSIG parser left unread bytes.");
 });
 
+ResolverPolicyQualification.Run(Check);
+
 Console.WriteLine($"ML-DSA qualification: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
