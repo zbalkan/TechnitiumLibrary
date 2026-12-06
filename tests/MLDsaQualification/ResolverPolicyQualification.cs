@@ -581,6 +581,73 @@ internal static partial class ResolverPolicyQualification
         });
     }
 
+    private static void CrossZoneQualification(Action<string, Action> check)
+    {
+        const string targetZone = "other.example.net";
+        const string target = "www." + targetZone;
+        foreach (bool sourceStrict in new[] { false, true })
+        foreach (bool targetStrict in new[] { false, true })
+        {
+            if (!sourceStrict && !targetStrict)
+                continue;
+
+            foreach (bool downgrade in new[] { false, true })
+            {
+                check($"Cross-zone CNAME: source strict={sourceStrict}, target strict={targetStrict}, downgrade={downgrade}", () =>
+                {
+                    DnsResourceRecord sourceKey = Key(sourceStrict ? DnssecAlgorithm.MLDSA44 : DnssecAlgorithm.ED25519, ChildZone);
+                    DnsResourceRecord targetKey = Key(targetStrict ? DnssecAlgorithm.MLDSA44 : DnssecAlgorithm.ED25519, targetZone);
+                    DnsResourceRecord sourceEd = Key(DnssecAlgorithm.ED25519, ChildZone);
+                    DnsResourceRecord targetEd = Key(DnssecAlgorithm.ED25519, targetZone);
+                    DnsResourceRecord[] Keys(bool strict, string zone) => strict
+                        ? [Key(DnssecAlgorithm.MLDSA44, zone), Key(DnssecAlgorithm.ED25519, zone)]
+                        : [Key(DnssecAlgorithm.ED25519, zone)];
+                    HierarchyClient client = new(new()
+                    {
+                        [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, Keys(sourceStrict, ChildZone), sourceKey),
+                        [(targetZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(targetZone, DnsResourceRecordType.DNSKEY, Keys(targetStrict, targetZone), targetKey),
+                        [(Host, DnsResourceRecordType.A)] = () =>
+                        {
+                            DnsResourceRecord alias = new(Host, DnsResourceRecordType.CNAME, DnsClass.IN, Ttl, new DnsCNAMERecordData(target));
+                            DnsResourceRecord address = new(target, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")));
+                            return new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, true, true, false, false, DnsResponseCode.NoError,
+                                [new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)],
+                                [alias, Sign([alias], downgrade && sourceStrict && !targetStrict ? sourceEd : sourceKey),
+                                 address, Sign([address], downgrade && targetStrict ? targetEd : targetKey)]);
+                        }
+                    });
+                    client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(sourceKey, ChildZone).RDATA);
+                    client.AddTrustAnchor(targetZone, (DnsDSRecordData)Ds(targetKey, targetZone).RDATA);
+                    bool rejected = false;
+                    try
+                    {
+                        DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                        Require(response.Answer.Count(r => r.Type is DnsResourceRecordType.CNAME or DnsResourceRecordType.A) == 2 &&
+                            response.Answer.Where(r => r.Type is DnsResourceRecordType.CNAME or DnsResourceRecordType.A).All(r => r.DnssecStatus == DnssecStatus.Secure), "Incomplete cross-zone authentication.");
+                    }
+                    catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
+                    Require(rejected == downgrade, "Incorrect cross-zone policy outcome.");
+                });
+            }
+        }
+
+        check("DNSKEY cache: strict to classical policy transition preserves existing reuse", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord signature = Sign(keys, keys[0]);
+            Validate(keys, [signature], keys, Policy(true), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(keys, signature));
+            FixtureClient client = new();
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            DnsClient.ResolverContext context = new();
+            int before = context.MaxCryptoValidations;
+            IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(keys[1])], client, cache, policy, context);
+            Require(!policy[Zone] && client.Requests == 0 && context.MaxCryptoValidations == before &&
+                result.Count(r => r.Type == DnsResourceRecordType.DNSKEY) == 2, "Classical policy did not reuse the authenticated RRset.");
+        });
+    }
+
     private static void TransitionQualification(Action<string, Action> check)
     {
         foreach (bool badCache in new[] { false, true })
@@ -797,6 +864,7 @@ internal static partial class ResolverPolicyQualification
         AuthorityQualification(check);
         CacheAndProofQualification(check);
         TransitionQualification(check);
+        CrossZoneQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
