@@ -2854,18 +2854,46 @@ namespace TechnitiumLibrary.Net.Dns
             //add current dns key
             allDnsKeyRecords.AddRange(currentDnsKeyRecords);
 
+            //Authenticate applicable configured ML-DSA anchors independently of RRSIG signer names.
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>> anchorKeys = dnsClient.GetApplicableMldsaTrustAnchors(response);
+            foreach (string zone in new List<string>(anchorKeys.Keys))
+            {
+                IReadOnlyList<DnsResourceRecord> keys;
+                if (zone.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
+                {
+                    keys = currentDnsKeyRecords;
+                }
+                else
+                {
+                    keys = await GetDnsKeyForAsync(anchorKeys[zone], dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+                    allDnsKeyRecords.AddRange(keys);
+                }
+
+                anchorKeys[zone] = keys;
+            }
+
             //find signer's names for verification
-            IReadOnlyCollection<string> signersNames = FindSignersNames(response);
+            IReadOnlyCollection<string> signersNames = FindSignersNames(response, mldsaRequirements);
 
             //find DNSKEYs for all signers that are sub domain names for last DS record owner name
             foreach (string signersName in signersNames)
             {
-                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
-                    continue; //already found DNSKEYs for last DS record owner name
+                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || anchorKeys.ContainsKey(signersName))
+                    continue; //already authenticated these DNSKEYs
 
                 IReadOnlyList<DnsResourceRecord> dnsKeyRecords;
+                string closestAnchor = null;
+                foreach (string zone in anchorKeys.Keys)
+                {
+                    if (IsWithinZone(signersName, zone) && ((closestAnchor is null) || (zone.Length > closestAnchor.Length)))
+                        closestAnchor = zone;
+                }
 
-                if (signersName.EndsWith("." + lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (lastDSOwnerName.Length == 0))
+                if (closestAnchor is not null)
+                {
+                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, anchorKeys[closestAnchor], dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
+                }
+                else if (signersName.EndsWith("." + lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (lastDSOwnerName.Length == 0))
                 {
                     //signer's name is a subdomain for last DS record owner name
                     //find signer's DNSKEYs
@@ -2873,15 +2901,29 @@ namespace TechnitiumLibrary.Net.Dns
                 }
                 else
                 {
-                    //signer's name is not related to last DS record
-                    //get root's DNSKEYs
-                    IReadOnlyList<DnsResourceRecord> rootDnsKeyRecords = await GetDnsKeyForAsync(ROOT_TRUST_ANCHORS, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+                    //signer's name is not related to last DS record; use its own configured anchor if applicable.
+                    IReadOnlyList<DnsResourceRecord> signerAnchor = ROOT_TRUST_ANCHORS;
+                    if (dnsClient._trustAnchors is not null)
+                    {
+                        string domain = signersName;
+                        while (domain is not null)
+                        {
+                            if (dnsClient._trustAnchors.TryGetValue(domain, out IReadOnlyList<DnsResourceRecord> configured))
+                            {
+                                signerAnchor = configured;
+                                break;
+                            }
 
-                    //find signer's DNSKEYs
-                    if (signersName.Length == 0)
-                        dnsKeyRecords = rootDnsKeyRecords;
+                            domain = DnsCache.GetParentZone(domain, true);
+                        }
+                    }
+
+                    IReadOnlyList<DnsResourceRecord> signerAnchorKeys = await GetDnsKeyForAsync(signerAnchor, dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+
+                    if (signersName.Equals(signerAnchor[0].Name, StringComparison.OrdinalIgnoreCase))
+                        dnsKeyRecords = signerAnchorKeys;
                     else
-                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, rootDnsKeyRecords, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
+                        dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, signerAnchorKeys, dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
 
                 if (dnsKeyRecords is null)
@@ -2910,7 +2952,7 @@ namespace TechnitiumLibrary.Net.Dns
                         {
                             foreach (DnsResourceRecord rrsigRecord in response.Answer)
                             {
-                                if (rrsigRecord.Type != DnsResourceRecordType.RRSIG)
+                                if ((rrsigRecord.Type != DnsResourceRecordType.RRSIG) || (rrsigRecord.DnssecStatus != DnssecStatus.Secure))
                                     continue;
 
                                 if (DnsRRSIGRecordData.IsWildcard(rrsigRecord, out string nextCloserName))
@@ -2961,7 +3003,7 @@ namespace TechnitiumLibrary.Net.Dns
                                                 qname = (lastRR.RDATA as DnsCNAMERecordData).Domain.ToLowerInvariant();
                                         }
 
-                                        if (IsDomainUnsigned(qname, unsignedZones))
+                                        if (IsDomainUnsigned(qname, unsignedZones, mldsaRequirements))
                                             break;
 
                                         DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, qname, question.Type, context);
@@ -3023,7 +3065,7 @@ namespace TechnitiumLibrary.Net.Dns
                             //empty answer and authority section
                             DnsQuestionRecord question = response.Question[0];
 
-                            if (IsDomainUnsigned(question.Name, unsignedZones))
+                            if (IsDomainUnsigned(question.Name, unsignedZones, mldsaRequirements))
                                 break;
 
                             response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.NSECMissing, "Attack detected! Missing non-existence proof (No Data) for " + question.ToString());
@@ -3044,7 +3086,7 @@ namespace TechnitiumLibrary.Net.Dns
                                     qname = (lastRR.RDATA as DnsCNAMERecordData).Domain.ToLowerInvariant();
                             }
 
-                            if (IsDomainUnsigned(qname, unsignedZones))
+                            if (IsDomainUnsigned(qname, unsignedZones, mldsaRequirements))
                                 break;
 
                             DnssecProofOfNonExistence proofOfNonExistence = await GetValidatedProofOfNonExistenceAsync(response, qname, question.Type, context);
@@ -3128,7 +3170,7 @@ namespace TechnitiumLibrary.Net.Dns
                 string ownerName = groupedRecord.Key;
                 Dictionary<DnsResourceRecordType, List<DnsResourceRecord>> rrsets = groupedRecord.Value;
 
-                if (IsDomainUnsigned(ownerName, unsignedZones))
+                if (IsDomainUnsigned(ownerName, unsignedZones, mldsaRequirements))
                 {
                     foreach (KeyValuePair<DnsResourceRecordType, List<DnsResourceRecord>> rrset in rrsets)
                         foreach (DnsResourceRecord record in rrset.Value)
@@ -3188,6 +3230,9 @@ namespace TechnitiumLibrary.Net.Dns
 
                             //Apply the policy of the authenticated signing zone, not the RRset owner.
                             if (!mldsaRequirements.TryGetValue(rrsig.SignersName, out bool requireMldsa) || (requireMldsa && (rrsig.Algorithm != DnssecAlgorithm.MLDSA44)))
+                                continue;
+
+                            if (CrossesKnownMldsaBoundary(rrset.Value[0], rrsig.SignersName, mldsaRequirements))
                                 continue;
 
                             //KeyTrap mitigation
@@ -3398,6 +3443,54 @@ namespace TechnitiumLibrary.Net.Dns
             }
 
             return currentDnsKeyRecords;
+        }
+
+        private static string GetAuthorityLookupName(DnsResourceRecord record)
+        {
+            if (record.Type == DnsResourceRecordType.DS)
+                return DnsCache.GetParentZone(record.Name, true);
+
+            if (record.RDATA is DnsNSECRecordData nsec)
+            {
+                bool hasNS = false;
+                foreach (DnsResourceRecordType type in nsec.Types)
+                {
+                    if (type == DnsResourceRecordType.SOA)
+                        return record.Name; //child-side apex NSEC
+
+                    if (type == DnsResourceRecordType.NS)
+                        hasNS = true;
+                }
+
+                if (hasNS)
+                    return DnsCache.GetParentZone(record.Name, true); //parent-side delegation NSEC
+            }
+
+            return record.Name;
+        }
+
+        private static bool IsWithinZone(string domain, string zone)
+        {
+            return (domain is not null) && ((zone.Length == 0) || domain.Equals(zone, StringComparison.OrdinalIgnoreCase) || domain.EndsWith("." + zone, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static bool CrossesKnownMldsaBoundary(DnsResourceRecord record, string signer, Dictionary<string, bool> mldsaRequirements)
+        {
+            string domain = GetAuthorityLookupName(record);
+            if (!IsWithinZone(domain, signer))
+                return true; //DS and parent-side NSEC cannot be authenticated by the child itself
+
+            //A known strict zone cannot be replaced by an ancestor's signature.
+            //This does not discover previously unknown delegation boundaries.
+            while (!domain.Equals(signer, StringComparison.OrdinalIgnoreCase))
+            {
+                if (mldsaRequirements.TryGetValue(domain, out bool requireMldsa) && requireMldsa)
+                    return true;
+
+                domain = DnsCache.GetParentZone(domain, true);
+            }
+
+            return false;
         }
 
         private static bool IsMldsaRequired(IReadOnlyList<DnsResourceRecord> dsRecords, string ownerName, DnsClass @class)
@@ -4052,7 +4145,7 @@ namespace TechnitiumLibrary.Net.Dns
             return DnssecProofOfNonExistence.NoProof;
         }
 
-        private static IReadOnlyCollection<string> FindSignersNames(DnsDatagram response)
+        private static IReadOnlyCollection<string> FindSignersNames(DnsDatagram response, Dictionary<string, bool> mldsaRequirements = null)
         {
             if ((response.Answer.Count == 0) && (response.Authority.Count == 0))
             {
@@ -4073,14 +4166,14 @@ namespace TechnitiumLibrary.Net.Dns
             {
                 List<string> signersNames = new List<string>();
 
-                FindSignersNames(response.Answer, signersNames, false);
-                FindSignersNames(response.Authority, signersNames, true);
+                FindSignersNames(response.Answer, signersNames, false, mldsaRequirements);
+                FindSignersNames(response.Authority, signersNames, true, mldsaRequirements);
 
                 return signersNames;
             }
         }
 
-        private static void FindSignersNames(IReadOnlyList<DnsResourceRecord> records, List<string> signersNames, bool isAuthoritySection)
+        private static void FindSignersNames(IReadOnlyList<DnsResourceRecord> records, List<string> signersNames, bool isAuthoritySection, Dictionary<string, bool> mldsaRequirements)
         {
             foreach (DnsResourceRecord record in records)
             {
@@ -4112,11 +4205,15 @@ namespace TechnitiumLibrary.Net.Dns
                         if (rrsig.TypeCovered == record.Type)
                         {
                             string signersName = rrsig.SignersName;
+                            isRecordCovered = true;
 
-                            if (!signersNames.Contains(signersName))
+                            //Do not discover an ancestor key for a signature that cannot cover a known strict zone.
+                            if ((mldsaRequirements is not null) && CrossesKnownMldsaBoundary(record, signersName, mldsaRequirements))
+                                continue;
+
+                            if (!signersNames.Exists(name => name.Equals(signersName, StringComparison.OrdinalIgnoreCase)))
                                 signersNames.Add(signersName);
 
-                            isRecordCovered = true;
                             break;
                         }
                     }
@@ -4137,22 +4234,35 @@ namespace TechnitiumLibrary.Net.Dns
                     {
                         string signersName = record.Name;
 
-                        if (!signersNames.Contains(signersName))
+                        if (!signersNames.Exists(name => name.Equals(signersName, StringComparison.OrdinalIgnoreCase)))
                             signersNames.Add(signersName);
                     }
                 }
             }
         }
 
-        private static bool IsDomainUnsigned(string domain, IReadOnlyList<string> unsignedZones)
+        private static bool IsDomainUnsigned(string domain, IReadOnlyList<string> unsignedZones, Dictionary<string, bool> mldsaRequirements)
         {
             if (unsignedZones is null)
                 return false;
 
             foreach (string unsignedZone in unsignedZones)
             {
-                if (domain.Equals(unsignedZone, StringComparison.OrdinalIgnoreCase) || domain.EndsWith("." + unsignedZone, StringComparison.OrdinalIgnoreCase))
-                    return true;
+                if (IsWithinZone(domain, unsignedZone))
+                {
+                    bool coveredByStrictZone = false;
+                    foreach (KeyValuePair<string, bool> policy in mldsaRequirements)
+                    {
+                        if (policy.Value && IsWithinZone(domain, policy.Key) && IsWithinZone(policy.Key, unsignedZone))
+                        {
+                            coveredByStrictZone = true;
+                            break;
+                        }
+                    }
+
+                    if (!coveredByStrictZone)
+                        return true;
+                }
             }
 
             return false;
@@ -5369,10 +5479,57 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
+        private Dictionary<string, IReadOnlyList<DnsResourceRecord>> GetApplicableMldsaTrustAnchors(DnsDatagram response)
+        {
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>> anchors = new Dictionary<string, IReadOnlyList<DnsResourceRecord>>(StringComparer.OrdinalIgnoreCase);
+            if (_trustAnchors is null)
+                return anchors;
+
+            void AddAnchor(string domain, DnsClass @class)
+            {
+                string closest = null;
+                IReadOnlyList<DnsResourceRecord> closestRecords = null;
+                foreach (KeyValuePair<string, IReadOnlyList<DnsResourceRecord>> entry in _trustAnchors)
+                {
+                    if (IsWithinZone(domain, entry.Key) && ((closest is null) || (entry.Key.Length > closest.Length)) && IsMldsaRequired(entry.Value, entry.Key, @class))
+                    {
+                        closest = entry.Key;
+                        closestRecords = entry.Value;
+                    }
+                }
+
+                if (closest is not null)
+                    anchors.TryAdd(closest, closestRecords);
+            }
+
+            DnsQuestionRecord question = response.Question[0];
+            //A DS query at an anchored apex still belongs to the parent. NSEC side depends on the record bitmap.
+            if (question.Type != DnsResourceRecordType.NSEC)
+                AddAnchor(question.Type == DnsResourceRecordType.DS ? DnsCache.GetParentZone(question.Name, true) : question.Name, question.Class);
+
+            foreach (IReadOnlyList<DnsResourceRecord> section in new[] { response.Answer, response.Authority })
+            {
+                foreach (DnsResourceRecord record in section)
+                {
+                    if ((record.Type == DnsResourceRecordType.RRSIG) || (record.Type == DnsResourceRecordType.OPT) || ((section == response.Authority) && (record.Type == DnsResourceRecordType.NS) && (response.Answer.Count == 0)))
+                        continue;
+
+                    AddAnchor(GetAuthorityLookupName(record), record.Class);
+                }
+            }
+
+            return anchors;
+        }
+
         private IReadOnlyList<DnsResourceRecord> GetTrustAnchorsFor(DnsDatagram response)
         {
             if (_trustAnchors is null)
                 return ROOT_TRUST_ANCHORS;
+
+            //An explicitly configured ML-DSA anchor is a mandatory local trust boundary.
+            //Choose it independently of the unverified response signers (RFC 6840 section 5.10).
+            foreach (IReadOnlyList<DnsResourceRecord> anchor in GetApplicableMldsaTrustAnchors(response).Values)
+                return anchor;
 
             IReadOnlyCollection<string> signersNames = FindSignersNames(response);
             List<DnsResourceRecord> selectedTrustAnchors = new List<DnsResourceRecord>();

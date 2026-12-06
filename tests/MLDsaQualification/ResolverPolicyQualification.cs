@@ -476,12 +476,101 @@ internal static class ResolverPolicyQualification
         }
     }
 
+    private static void AuthorityQualification(Action<string, Action> check)
+    {
+        foreach (bool includeValidChildSignature in new[] { false, true })
+        {
+            check(includeValidChildSignature ? "Authority: valid child signature survives irrelevant ancestor signature" : "Authority: known strict child rejects ancestor signature", () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                DnsResourceRecord[] records = [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))];
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = true };
+                DnsResourceRecord[] signatures = includeValidChildSignature ? [Sign(records, parent), Sign(records, child)] : [Sign(records, parent)];
+                Validate(records, signatures, [parent, child], policy, includeValidChildSignature);
+            });
+        }
+
+        check("Authority: parent-side DS remains valid at strict child cut", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+            DnsResourceRecord[] records = [Ds(child, ChildZone)];
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = true };
+            Validate(records, [Sign(records, parent)], [parent, child], policy, true);
+        });
+
+        check("Authority: parent-side NSEC remains valid at strict child cut", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+            DnsResourceRecord[] records = [new(ChildZone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData("next.example.com", [DnsResourceRecordType.NS, DnsResourceRecordType.DS, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]))];
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = true };
+            Validate(records, [Sign(records, parent)], [parent, child], policy, true, authority: true);
+        });
+
+        check("Authority: child-side apex NSEC cannot use parent signature", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+            DnsResourceRecord[] records = [new(ChildZone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData(Host, [DnsResourceRecordType.SOA, DnsResourceRecordType.NS, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]))];
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = true };
+            Validate(records, [Sign(records, parent)], [parent, child], policy, false, authority: true);
+        });
+
+        foreach (bool includeValidChildSignature in new[] { false, true })
+        {
+            check(includeValidChildSignature ? "Trust anchor: strict child survives ancestor-first signature ordering" : "Trust anchor: reject ancestor signature despite configured classical parent", () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses = new()
+                {
+                    [(Zone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(Zone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.ED25519)], parent),
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44, ChildZone)], child),
+                    [(Host, DnsResourceRecordType.A)] = () => SignedResponse(Host, DnsResourceRecordType.A,
+                        [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))],
+                        includeValidChildSignature ? [parent, child] : [parent])
+                };
+                HierarchyClient client = new(responses);
+                client.AddTrustAnchor(Zone, (DnsDSRecordData)Ds(parent).RDATA);
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+
+                string actual;
+                try
+                {
+                    DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                    actual = response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus.ToString();
+                }
+                catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { actual = "Rejected"; }
+                Require(actual == (includeValidChildSignature ? "Secure" : "Rejected"), "Unexpected anchor validation outcome: " + actual);
+            });
+        }
+
+        check("Trust anchor: DS at strict apex still uses parent anchor", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+            DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+            Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses = new()
+            {
+                [(Zone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(Zone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.ED25519)], parent),
+                [(ChildZone, DnsResourceRecordType.DS)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DS, [Ds(child, ChildZone)], parent)
+            };
+            HierarchyClient client = new(responses);
+            client.AddTrustAnchor(Zone, (DnsDSRecordData)Ds(parent).RDATA);
+            client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+            DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(ChildZone, DnsResourceRecordType.DS, DnsClass.IN)).GetAwaiter().GetResult();
+            Require(response.Answer.Single(r => r.Type == DnsResourceRecordType.DS).DnssecStatus == DnssecStatus.Secure, "Parent-side DS did not authenticate.");
+        });
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
         DSCacheQualification(check);
         ClassicalQualification(check);
         ForwardingQualification(check);
+        AuthorityQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
