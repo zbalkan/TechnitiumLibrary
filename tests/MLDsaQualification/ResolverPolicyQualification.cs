@@ -483,6 +483,33 @@ internal static partial class ResolverPolicyQualification
 
     private static void AuthorityQualification(Action<string, Action> check)
     {
+        check("Authority: strict zone remains protected within an unsigned ancestor", () =>
+        {
+            MethodInfo method = typeof(DnsClient).GetMethod("IsDomainUnsigned", BindingFlags.NonPublic | BindingFlags.Static)!;
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [ChildZone.ToUpperInvariant()] = true };
+            bool IsUnsigned(string name, params string[] zones) => (bool)method.Invoke(null, [name, zones, policy])!;
+            Require(!IsUnsigned(ChildZone, Zone), "Strict apex was classified as unsigned.");
+            Require(!IsUnsigned(Host, Zone), "Strict descendant was classified as unsigned.");
+            Require(IsUnsigned("other." + Zone, Zone), "Unrelated unsigned name was rejected.");
+            Require(IsUnsigned("www.unsigned." + ChildZone, "unsigned." + ChildZone), "Unsigned sub-delegation beneath strict zone was rejected.");
+            policy[ChildZone] = false;
+            Require(IsUnsigned(Host, Zone), "Classical unsigned-zone behaviour changed.");
+        });
+
+        check("Authority: NSEC3 owner must be immediately beneath the signing zone", () =>
+        {
+            MethodInfo method = typeof(DnsClient).GetMethod("CrossesKnownMldsaBoundary", BindingFlags.NonPublic | BindingFlags.Static)!;
+            byte[] hash = Convert.FromHexString("801deada8ec92c26d2a25c099c30e2533029e4d6");
+            DnsResourceRecord nsec3 = new("g0eulmkep4m2dkl2bg4poc72aco2jp6m." + ChildZone, DnsResourceRecordType.NSEC3, DnsClass.IN, Ttl,
+                new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, DnssecNSEC3Flags.None, 0, [], hash, [DnsResourceRecordType.NS]));
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { ["other." + Zone] = true, [Zone] = false, [ChildZone] = false };
+            bool Crosses(string signer) => (bool)method.Invoke(null, [nsec3, signer, policy])!;
+            Require(Crosses(Zone), "NSEC3 owner accepted a non-enclosing ancestor signer.");
+            Require(!Crosses(ChildZone.ToUpperInvariant()), "Correct NSEC3 signing zone was rejected.");
+            policy["other." + Zone] = false;
+            Require(!Crosses(Zone), "Strict NSEC3 restriction applied to classical-only policy.");
+        });
+
         check("Authority: strict policy boundary checks do not alter the classical path", () =>
         {
             MethodInfo method = typeof(DnsClient).GetMethod("CrossesKnownMldsaBoundary", BindingFlags.NonPublic | BindingFlags.Static)!;
