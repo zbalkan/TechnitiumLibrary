@@ -5,7 +5,7 @@ using TechnitiumLibrary.Net.Dns;
 using TechnitiumLibrary.Net.Dns.Dnssec;
 using TechnitiumLibrary.Net.Dns.ResourceRecords;
 
-internal static class ResolverPolicyQualification
+internal static partial class ResolverPolicyQualification
 {
     private const string Zone = "example.com";
     private const uint Ttl = 3600;

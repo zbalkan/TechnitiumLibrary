@@ -25,3 +25,15 @@ jobs:
         run: dotnet list TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj package --include-transitive
       - name: Run deterministic ML-DSA qualification
         run: dotnet run --project tests/MLDsaQualification/MLDsaQualification.csproj --configuration Release
+      - name: Run isolated recursive resolver qualification
+        shell: bash
+        run: |
+          assembly="$PWD/tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll"
+          sudo unshare --net --fork bash -euc '
+            ip link set lo up
+            ip address add 192.0.2.53/32 dev lo
+            ip address add 192.0.2.54/32 dev lo
+            ip address add 192.0.2.55/32 dev lo
+            sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+            exec runuser -u "$1" -- "$2" "$3" --network-qualification
+          ' _ "$USER" "$(command -v dotnet)" "$assembly"
