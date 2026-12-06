@@ -10,8 +10,15 @@ internal static class ResolverPolicyQualification
     private const string Zone = "example.com";
     private const uint Ttl = 3600;
     private static readonly uint Now = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-    private static readonly MLDsaPrivateKeyParameters Mldsa = MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_44, Enumerable.Range(0, 32).Select(i => (byte)i).ToArray());
-    private static readonly Ed25519PrivateKeyParameters Ed = new Ed25519PrivateKeyParameters(Enumerable.Range(32, 32).Select(i => (byte)i).ToArray(), 0);
+    // Deterministic test-only keys, separated by zone and algorithm.
+    private static byte[] Seed(string zone, string algorithm)
+        => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(algorithm + ":" + zone.ToLowerInvariant()));
+
+    private static MLDsaPrivateKeyParameters MlKey(string zone)
+        => MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_44, Seed(zone, "ML-DSA-44"));
+
+    private static Ed25519PrivateKeyParameters EdKey(string zone)
+        => new(Seed(zone, "Ed25519"), 0);
 
     // Invoke the existing private resolver algorithms without adding production test hooks.
     private static readonly MethodInfo RequiresMethod = typeof(DnsClient).GetMethod("IsMldsaRequired", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -27,7 +34,7 @@ internal static class ResolverPolicyQualification
 
     private static DnsResourceRecord Key(DnssecAlgorithm algorithm, string zone = Zone, DnsClass cls = DnsClass.IN, DnsDnsKeyFlag flags = DnsDnsKeyFlag.ZoneKey)
     {
-        byte[] raw = algorithm == DnssecAlgorithm.MLDSA44 ? Mldsa.GetPublicKeyEncoded() : Ed.GeneratePublicKey().GetEncoded();
+        byte[] raw = algorithm == DnssecAlgorithm.MLDSA44 ? MlKey(zone).GetPublicKeyEncoded() : EdKey(zone).GeneratePublicKey().GetEncoded();
         return new DnsResourceRecord(zone, DnsResourceRecordType.DNSKEY, cls, Ttl, new DnsDNSKEYRecordData(flags, 3, algorithm, DnssecPublicKey.Parse(algorithm, raw)));
     }
 
@@ -37,18 +44,23 @@ internal static class ResolverPolicyQualification
     private static DnsResourceRecord UnsupportedDigestDs(DnsResourceRecord key)
     {
         DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
+        return WireDs(key.Name, data.ComputedKeyTag, data.Algorithm, (DnssecDigestType)250);
+    }
+
+    private static DnsResourceRecord WireDs(string owner, ushort tag, DnssecAlgorithm algorithm, DnssecDigestType digestType)
+    {
         // Unknown digest types are accepted from the wire, not by the authoring constructor.
         using MemoryStream wire = new(new byte[38]); // RDLENGTH + key tag + algorithm + digest type + 32 digest bytes
         wire.WriteByte(0);
         wire.WriteByte(36);
-        wire.WriteByte((byte)(data.ComputedKeyTag >> 8));
-        wire.WriteByte((byte)data.ComputedKeyTag);
-        wire.WriteByte((byte)data.Algorithm);
-        wire.WriteByte(250);
+        wire.WriteByte((byte)(tag >> 8));
+        wire.WriteByte((byte)tag);
+        wire.WriteByte((byte)algorithm);
+        wire.WriteByte((byte)digestType);
         wire.Position = 0;
         DnsDSRecordData parsed = new(wire);
-        Require((byte)parsed.DigestType == 250 && parsed.KeyTag == data.ComputedKeyTag && parsed.Algorithm == data.Algorithm && parsed.Digest.Length == 32 && wire.Position == wire.Length, "Unsupported digest wire fixture was not parsed correctly.");
-        return new(Zone, DnsResourceRecordType.DS, DnsClass.IN, Ttl, parsed);
+        Require(parsed.DigestType == digestType && parsed.KeyTag == tag && parsed.Algorithm == algorithm && parsed.Digest.Length == 32 && wire.Position == wire.Length, "Unsupported digest wire fixture was not parsed correctly.");
+        return new(owner, DnsResourceRecordType.DS, DnsClass.IN, Ttl, parsed);
     }
 
     private static bool Requires(IReadOnlyList<DnsResourceRecord> records)
@@ -72,14 +84,14 @@ internal static class ResolverPolicyQualification
         if (data.Algorithm == DnssecAlgorithm.MLDSA44)
         {
             MLDsaSigner signer = new(MLDsaParameters.ml_dsa_44, true);
-            signer.Init(true, Mldsa);
+            signer.Init(true, MlKey(key.Name));
             signer.BlockUpdate(input, 0, input.Length);
             signature = signer.GenerateSignature();
         }
         else
         {
             Ed25519Signer signer = new();
-            signer.Init(true, Ed);
+            signer.Init(true, EdKey(key.Name));
             signer.BlockUpdate(input, 0, input.Length);
             signature = signer.GenerateSignature();
         }
@@ -361,11 +373,115 @@ internal static class ResolverPolicyQualification
         }
     }
 
+    // Adapted from the independent hard-validation hierarchy (I01, I02, I05, I07, I14).
+    // Only controlled local responses are used; no global trust-anchor mutation or network traffic.
+    private sealed class HierarchyClient : DnsClient
+    {
+        private readonly Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> _responses;
+        internal HierarchyClient(Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses) : base(System.Net.IPAddress.Loopback)
+        {
+            _responses = responses;
+            DnssecValidation = true;
+        }
+
+        protected override Task<DnsDatagram> InternalResolveAsync(DnsDatagram request, Func<DnsDatagram, CancellationToken, Task<DnsDatagram>> getValidatedResponseAsync = null, bool doNotReorderNameServers = false, ResolverContext context = null, CancellationToken cancellationToken = default)
+        {
+            DnsQuestionRecord question = request.Question[0];
+            if (!_responses.TryGetValue((question.Name.ToLowerInvariant(), question.Type), out var make))
+                throw new InvalidOperationException("Unexpected fixture query: " + question);
+            DnsDatagram response = make();
+            return getValidatedResponseAsync is null ? Task.FromResult(response) : getValidatedResponseAsync(response, cancellationToken);
+        }
+    }
+
+    private const string Host = "www." + ChildZone;
+
+    private static DnsDatagram SignedResponse(string name, DnsResourceRecordType type, DnsResourceRecord[] records, params DnsResourceRecord[] signers)
+        => new(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false, DnsResponseCode.NoError,
+            [new DnsQuestionRecord(name, type, DnsClass.IN)], [.. records, .. signers.Select(k => Sign(records, k))]);
+
+    private static DnsResourceRecord[] SplitDs()
+        => [WireDs(ChildZone, 1, DnssecAlgorithm.MLDSA44, (DnssecDigestType)250), WireDs(ChildZone, 2, (DnssecAlgorithm)253, DnssecDigestType.SHA256)];
+
+    private static void ForwardingQualification(Action<string, Action> check)
+    {
+        foreach (var scenario in new (string Name, bool Strict, bool ClassicalSignature, bool ChildAnchor, bool Split, bool Reverse, bool AddUsable, string Expected)[]
+        {
+            ("ML-DSA child", true, false, false, false, false, false, "Secure"),
+            ("mixed child rejects classical-only signature", true, true, false, false, false, false, "Rejected"),
+            ("configured ML-DSA child anchor", true, false, true, false, false, false, "Secure"),
+            ("classical child", false, true, false, false, false, false, "Secure"),
+            ("split DS support", true, false, false, true, false, false, "Insecure"),
+            ("split DS support reversed", true, false, false, true, true, false, "Insecure"),
+            ("split DS with usable ML-DSA record", true, false, false, true, false, true, "Secure")
+        })
+        {
+            check("Forwarding hierarchy: " + scenario.Name, () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord childClassical = Key(DnssecAlgorithm.ED25519, ChildZone);
+                DnsResourceRecord childMl = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                Require(!((DnsDNSKEYRecordData)parent.RDATA).PublicKey.RawPublicKey.SequenceEqual(((DnsDNSKEYRecordData)childClassical.RDATA).PublicKey.RawPublicKey), "Zones must have distinct keys.");
+                DnsResourceRecord[] ChildKeys() => scenario.Strict ? [Key(DnssecAlgorithm.MLDSA44, ChildZone), Key(DnssecAlgorithm.ED25519, ChildZone)] : [Key(DnssecAlgorithm.ED25519, ChildZone)];
+                DnsResourceRecord[] ChildDS()
+                {
+                    if (!scenario.Split)
+                        return ChildKeys().Select(k => Ds(k, ChildZone)).ToArray();
+                    DnsResourceRecord[] ds = SplitDs();
+                    if (scenario.Reverse) Array.Reverse(ds);
+                    return scenario.AddUsable ? [.. ds, Ds(childMl, ChildZone)] : ds;
+                }
+
+                Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses = new()
+                {
+                    [(Zone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(Zone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.ED25519)], parent),
+                    [(ChildZone, DnsResourceRecordType.DS)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DS, ChildDS(), parent),
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, ChildKeys(), ChildKeys()),
+                    [(Host, DnsResourceRecordType.A)] = () => SignedResponse(Host, DnsResourceRecordType.A,
+                        [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))],
+                        scenario.ClassicalSignature ? childClassical : childMl)
+                };
+                HierarchyClient client = new(responses);
+                DnsResourceRecord anchor = scenario.ChildAnchor ? Ds(childMl, ChildZone) : Ds(parent);
+                client.AddTrustAnchor(anchor.Name, (DnsDSRecordData)anchor.RDATA);
+
+                string actual;
+                try
+                {
+                    DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                    actual = response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus.ToString();
+                }
+                catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException")
+                {
+                    actual = "Rejected";
+                }
+                Require(actual == scenario.Expected, "Expected " + scenario.Expected + ", observed " + actual);
+            });
+        }
+
+        foreach (bool usable in new[] { false, true })
+        {
+            check(usable ? "DS referral: supported pair among unsupported records" : "DS referral: split support is not a usable path", () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord[] records = usable ? [.. SplitDs(), Ds(Key(DnssecAlgorithm.MLDSA44, ChildZone), ChildZone)] : SplitDs();
+                DnsResourceRecord signature = Sign(records, parent);
+                Validate(records, [signature], [parent], Policy(false), true, authority: true);
+                DnsDatagram response = new(0, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, DnsResponseCode.NoError,
+                    [new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)], null, [.. records, signature]);
+                MethodInfo method = typeof(DnsClient).GetMethod("TryGetDSFromResponseAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+                var result = ((Task<Tuple<bool, IReadOnlyList<DnsResourceRecord>>>)method.Invoke(null, [response, ChildZone, new DnsClient.ResolverContext()])!).GetAwaiter().GetResult();
+                Require(result.Item1 && (usable ? result.Item2 is not null && result.Item2.Count == records.Length : result.Item2 is null), "Incorrect referral DS eligibility.");
+            });
+        }
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
         DSCacheQualification(check);
         ClassicalQualification(check);
+        ForwardingQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
