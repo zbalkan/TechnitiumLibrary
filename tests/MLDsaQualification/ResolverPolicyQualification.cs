@@ -74,11 +74,11 @@ internal static partial class ResolverPolicyQualification
         return result;
     }
 
-    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false, byte? labels = null)
+    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false, byte? labels = null, uint? signatureTtl = null, uint? originalTtl = null, uint? expiration = null)
     {
         DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
         DnsResourceRecord first = rrset[0];
-        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, labels ?? DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
+        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, labels ?? DnsRRSIGRecordData.GetLabelCount(first.Name), originalTtl ?? Ttl, expiration ?? (Now + 86400), Now - 86400, data.ComputedKeyTag, key.Name, sig);
         Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), rrset, out byte[] input, out _), "Fixture canonicalisation failed.");
         byte[] signature;
         if (data.Algorithm == DnssecAlgorithm.MLDSA44)
@@ -97,7 +97,7 @@ internal static partial class ResolverPolicyQualification
         }
         if (corrupt)
             signature[0] ^= 1;
-        return new(first.Name, DnsResourceRecordType.RRSIG, first.Class, Ttl, Header(signature));
+        return new(first.Name, DnsResourceRecordType.RRSIG, first.Class, signatureTtl ?? Ttl, Header(signature));
     }
 
     private static void Validate(DnsResourceRecord[] rrset, DnsResourceRecord[] signatures, IReadOnlyList<DnsResourceRecord> keys, Dictionary<string, bool> policy, bool secure, DnsClient.ResolverContext context = null, bool authority = false)
@@ -696,6 +696,66 @@ internal static partial class ResolverPolicyQualification
         });
     }
 
+    private static void LifetimeQualification(Action<string, Action> check)
+    {
+        foreach (var scenario in new (string Name, uint RecordTtl, uint SignatureTtl, uint OriginalTtl, uint Validity, uint Bound, uint? CacheMin, uint CacheMax, bool RejectedSignature)[]
+        {
+            ("RRset TTL", 120, 600, 600, 600, 120, null, 3600, false),
+            ("RRSIG TTL", 600, 120, 600, 600, 120, null, 3600, false),
+            ("original TTL", 600, 600, 120, 600, 120, null, 3600, false),
+            ("signature validity", 600, 600, 600, 120, 120, null, 3600, false),
+            ("rejected signature", 120, 600, 600, 600, 120, null, 3600, true),
+            ("cache minimum TTL", 120, 600, 600, 600, 120, 300, 3600, false),
+            ("cache maximum TTL", 600, 600, 600, 600, 120, 0, 120, false),
+            ("zero TTL", 0, 600, 600, 600, 0, null, 3600, false)
+        })
+        {
+            check("ML-DSA lifetime: " + scenario.Name, () =>
+            {
+                DnsResourceRecord key = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                uint expires = (uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds() + scenario.Validity;
+                DnsDatagram Answer()
+                {
+                    DnsResourceRecord[] rrset = [new(Host, DnsResourceRecordType.A, DnsClass.IN, scenario.RecordTtl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))];
+                    DnsResourceRecord valid = Sign(rrset, key, signatureTtl: scenario.SignatureTtl, originalTtl: scenario.OriginalTtl, expiration: expires);
+                    DnsResourceRecord[] signatures = scenario.RejectedSignature
+                        ? [Sign(rrset, key, corrupt: true, signatureTtl: 1), valid]
+                        : [valid];
+                    return new(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false, DnsResponseCode.NoError,
+                        [new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)], [.. rrset, .. signatures]);
+                }
+
+                HierarchyClient client = new(new()
+                {
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44, ChildZone)], key),
+                    [(Host, DnsResourceRecordType.A)] = Answer
+                });
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(key, ChildZone).RDATA);
+                if (scenario.CacheMin.HasValue)
+                    client.Cache = new DnsCache { MinimumRecordTtl = scenario.CacheMin.Value, MaximumRecordTtl = scenario.CacheMax };
+
+                void CheckAnswer(DnsDatagram response)
+                {
+                    DnsResourceRecord rr = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
+                    DnsResourceRecord sig = response.Answer.Single(r => r.Type == DnsResourceRecordType.RRSIG && r.DnssecStatus == DnssecStatus.Secure);
+                    Require(rr.DnssecStatus == DnssecStatus.Secure, "Expected authenticated address.");
+                    uint upper = scenario.Bound;
+                    uint lower = upper > 10 ? upper - 10 : 0;
+                    Require(rr.TTL >= lower && rr.TTL <= upper && sig.TTL >= lower && sig.TTL <= upper,
+                        $"Expected authenticated TTLs in [{lower}, {upper}], observed RRset={rr.TTL}, RRSIG={sig.TTL}.");
+                }
+
+                DnsQuestionRecord question = new(Host, DnsResourceRecordType.A, DnsClass.IN);
+                CheckAnswer(client.ResolveAsync(question).GetAwaiter().GetResult());
+                if (scenario.CacheMin.HasValue)
+                {
+                    CheckAnswer(client.ResolveAsync(question).GetAwaiter().GetResult());
+                    Require(client.AddressRequests == 1, "Expected warm cache reuse.");
+                }
+            });
+        }
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
@@ -704,6 +764,7 @@ internal static partial class ResolverPolicyQualification
         ForwardingQualification(check);
         AuthorityQualification(check);
         CacheAndProofQualification(check);
+        LifetimeQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
