@@ -25,6 +25,10 @@ internal static partial class ResolverPolicyQualification
         private readonly CancellationTokenSource _stop = new();
         private readonly Task _serve;
         private readonly ConcurrentDictionary<(string, DnsResourceRecordType), int> _queries = new();
+        private int _referrals;
+
+        internal int Referrals => Volatile.Read(ref _referrals);
+        internal string QueryTrace => string.Join(", ", _queries.Select(pair => $"[{pair.Key.Item1}]/{pair.Key.Item2}={pair.Value}"));
 
         internal LocalDnsFixture(IPAddress address, Func<DnsDatagram, DnsDatagram> respond)
         {
@@ -47,6 +51,9 @@ internal static partial class ResolverPolicyQualification
                     DnsQuestionRecord question = request.Question.Single();
                     _queries.AddOrUpdate((question.Name.ToLowerInvariant(), question.Type), 1, (_, old) => old + 1);
                     DnsDatagram response = respond(request);
+                    if (response.Answer.Count == 0 && response.Authority.Any(r => r.Type == DnsResourceRecordType.NS))
+                        Interlocked.Increment(ref _referrals);
+
                     using MemoryStream output = new();
                     response.WriteTo(output);
                     Require(output.Length <= 4096, "Fixture requires TCP; UDP response exceeds advertised buffer.");
@@ -170,7 +177,8 @@ internal static partial class ResolverPolicyQualification
             catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
 
             Require(rejected == shouldReject, "Unexpected recursive DNSSEC outcome.");
-            Require(rootServer.Queries("", DnsResourceRecordType.NS) > 0 && rootServer.Queries(Host, DnsResourceRecordType.A) > 0 && parentServer.Queries(Host, DnsResourceRecordType.A) > 0, "Recursive entry point did not traverse the hierarchy.");
+            Console.WriteLine($"Recursive fixture {scenario}: root {rootServer.QueryTrace}; parent {parentServer.QueryTrace}; child {childServer.QueryTrace}");
+            Require(rootServer.Referrals > 0 && parentServer.Referrals > 0, "Recursive entry point did not traverse both referrals.");
             if (scenario != 4)
                 Require(childServer.Queries(Host, DnsResourceRecordType.A) > 0, "Child authority was not reached.");
             else
@@ -178,9 +186,11 @@ internal static partial class ResolverPolicyQualification
 
             if (scenario == 0)
             {
+                int rootReferrals = rootServer.Referrals;
+                int parentReferrals = parentServer.Referrals;
                 DnsDatagram cachedReferralResponse = Resolve(SecondHost);
                 Require(cachedReferralResponse.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus == DnssecStatus.Secure, "Warm referral did not authenticate child response.");
-                Require(rootServer.Queries(SecondHost, DnsResourceRecordType.A) == 0 && parentServer.Queries(SecondHost, DnsResourceRecordType.A) == 0 && childServer.Queries(SecondHost, DnsResourceRecordType.A) > 0, "Warm referral path was not exercised.");
+                Require(rootServer.Referrals == rootReferrals && parentServer.Referrals == parentReferrals && childServer.Queries(SecondHost, DnsResourceRecordType.A) > 0, "Warm referral path was not exercised.");
             }
         }
         finally
