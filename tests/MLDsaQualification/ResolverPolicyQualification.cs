@@ -581,6 +581,94 @@ internal static partial class ResolverPolicyQualification
         });
     }
 
+    private static void TransitionQualification(Action<string, Action> check)
+    {
+        foreach (bool badCache in new[] { false, true })
+        {
+            check(badCache ? "Forwarding cache: strict anchor preserves cached DNSSEC failure" : "Forwarding cache: strict anchor preserves cached resolution failure", () =>
+            {
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                DnsQuestionRecord question = new(Host, DnsResourceRecordType.A, DnsClass.IN);
+                DnsCache cache = new();
+                cache.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, false, false, true, true, false, false,
+                    badCache ? DnsResponseCode.NoError : DnsResponseCode.ServerFailure, [question]), badCache);
+                HierarchyClient client = new(new()) { Cache = cache };
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+                for (int i = 0; i < 2; i++)
+                {
+                    DnsDatagram response = client.ResolveAsync(question).GetAwaiter().GetResult();
+                    Require(response.RCODE == DnsResponseCode.ServerFailure && !response.AuthenticData && response.Answer.Count == 0, "Cached failure became an authenticated answer.");
+                }
+                Require(client.AddressRequests == 0, "Cached failure triggered an outbound query.");
+            });
+        }
+
+        check("DNSKEY cache: concurrent strict reauthentication isolates record state", () =>
+        {
+            DnsResourceRecord[] keys = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord signature = Sign(keys, keys[0]);
+            Validate(keys, [signature], keys, Policy(true), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(keys, signature));
+            DnsResourceRecord[] ds = [Ds(keys[0]), Ds(keys[1])];
+            FixtureClient client = new();
+            Parallel.For(0, 32, _ =>
+            {
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+                IReadOnlyList<DnsResourceRecord> result = RetrieveKeys(ds, client, cache, policy, new());
+                Require(policy[Zone] && result.Count(r => r.Type == DnsResourceRecordType.DNSKEY) == 2, "Incomplete concurrent authentication.");
+                Require(result.Where(r => r.Type == DnsResourceRecordType.DNSKEY).All(r => r.DnssecStatus == DnssecStatus.Secure && !keys.Any(k => ReferenceEquals(k, r))), "Concurrent authentication reused shared record state.");
+            });
+            Require(client.Requests == 0 && keys.All(k => k.DnssecStatus == DnssecStatus.Secure) && signature.DnssecStatus == DnssecStatus.Secure, "Concurrent cache validation changed source state or queried upstream.");
+        });
+
+        foreach (bool ancestorOnly in new[] { false, true })
+        {
+            check(ancestorOnly ? "Trust anchor: nested strict child rejects ancestor signature" : "Trust anchor: nested strict child uses its own key", () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                HierarchyClient client = new(new()
+                {
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44, ChildZone)], child),
+                    [(Host, DnsResourceRecordType.A)] = () => SignedResponse(Host, DnsResourceRecordType.A,
+                        [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))], ancestorOnly ? parent : child)
+                });
+                client.AddTrustAnchor(Zone, (DnsDSRecordData)Ds(parent).RDATA);
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+                bool rejected = false;
+                try
+                {
+                    DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                    Require(response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus == DnssecStatus.Secure, "Nested anchor did not authenticate the answer.");
+                }
+                catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
+                Require(rejected == ancestorOnly, "Incorrect nested anchor outcome.");
+            });
+        }
+
+        check("Forwarding hierarchy: strict parent permits authenticated unsigned delegation", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord child = Key(DnssecAlgorithm.ED25519, ChildZone);
+            HierarchyClient client = new(new()
+            {
+                [(Zone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(Zone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44)], parent),
+                [(ChildZone, DnsResourceRecordType.DS)] = () =>
+                {
+                    DnsResourceRecord soa = new(Zone, DnsResourceRecordType.SOA, DnsClass.IN, Ttl, new DnsSOARecordData("ns.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, Ttl));
+                    DnsResourceRecord denial = new(ChildZone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData("next.example.com", [DnsResourceRecordType.NS, DnsResourceRecordType.RRSIG, DnsResourceRecordType.NSEC]));
+                    return DSResponse(DnsResponseCode.NoError, authority: [soa, Sign([soa], parent), denial, Sign([denial], parent)]);
+                },
+                [(Host, DnsResourceRecordType.A)] = () => SignedResponse(Host, DnsResourceRecordType.A,
+                    [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))], child)
+            });
+            client.AddTrustAnchor(Zone, (DnsDSRecordData)Ds(parent).RDATA);
+            DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+            Require(response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus == DnssecStatus.Insecure, "Authenticated unsigned delegation was not preserved.");
+        });
+    }
+
     private static void CacheAndProofQualification(Action<string, Action> check)
     {
         foreach (bool staleClassical in new[] { false, true })
@@ -708,6 +796,7 @@ internal static partial class ResolverPolicyQualification
         ForwardingQualification(check);
         AuthorityQualification(check);
         CacheAndProofQualification(check);
+        TransitionQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
