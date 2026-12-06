@@ -640,7 +640,18 @@ internal static class ResolverPolicyQualification
                 const string otherHash = "748m1n29pjobdd4tjv2qgb97pdp9doj0";
                 const string apexHash = "onib9mgub9h0rml3cdf5bgrj59dkjhvk";
                 DnsResourceRecord Nsec3(string hash, byte[] salt, ushort iterations, DnssecNSEC3Flags flags, DnsResourceRecordType[] types, string next)
-                    => new(hash + "." + Zone, DnsResourceRecordType.NSEC3, DnsClass.IN, Ttl, new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, flags, iterations, salt, DnsNSEC3RecordData.GetHashedOwnerNameFrom(next), types));
+                {
+                    byte[] nextHash = Convert.FromHexString(next switch
+                    {
+                        childHash => "801deada8ec92c26d2a25c099c30e2533029e4d6",
+                        otherHash => "391160dc49ccf0b6b49d9fc5a82d27cb7296e260",
+                        apexHash => "c5e4b4da1e5a620ddaa3635e55c3732a5b49c7f4",
+                        _ => throw new InvalidOperationException("Unknown test hash.")
+                    });
+                    DnsNSEC3RecordData data = new(DnssecNSEC3HashAlgorithm.SHA1, flags, iterations, salt, nextHash, types);
+                    Require(data.NextHashedOwnerName.Equals(next, StringComparison.OrdinalIgnoreCase), "Independent next hash encoding differs: " + data.NextHashedOwnerName);
+                    return new(hash + "." + Zone, DnsResourceRecordType.NSEC3, DnsClass.IN, Ttl, data);
+                }
                 DnsResourceRecord first = Nsec3(otherHash, [], 0, DnssecNSEC3Flags.None, [DnsResourceRecordType.NS], childHash);
                 DnsResourceRecord proof = variant == 3
                     ? Nsec3(apexHash, [], 0, DnssecNSEC3Flags.OptOut, [DnsResourceRecordType.SOA, DnsResourceRecordType.NS, DnsResourceRecordType.DNSKEY, DnsResourceRecordType.RRSIG], apexHash)
@@ -654,6 +665,18 @@ internal static class ResolverPolicyQualification
                 }
                 authority.Add(proof);
                 authority.Add(Sign([proof], parent));
+                if (variant == 3)
+                {
+                    DnsNSEC3RecordData data = (DnsNSEC3RecordData)proof.RDATA;
+                    Require(data.ComputeHashedOwnerName(Zone).Equals(apexHash, StringComparison.OrdinalIgnoreCase), "Independent apex hash differs: " + data.ComputeHashedOwnerName(Zone));
+                    Require(data.ComputeHashedOwnerName(ChildZone).Equals(childHash, StringComparison.OrdinalIgnoreCase), "Independent child hash differs: " + data.ComputeHashedOwnerName(ChildZone));
+                    Require(DnsNSECRecordData.IsDomainCovered(proof.Name, data.NextHashedOwnerName + "." + Zone, childHash + "." + Zone), "Singleton Opt-Out interval does not cover child.");
+                    MethodInfo proofMethod = typeof(DnsNSEC3RecordData).GetMethod("GetValidatedProofOfNonExistenceAsync", BindingFlags.NonPublic | BindingFlags.Static)!;
+                    Task proofTask = (Task)proofMethod.Invoke(null, [authority.ToArray(), ChildZone, DnsResourceRecordType.DS, false, null, null, new DnsClient.ResolverContext()])!;
+                    proofTask.GetAwaiter().GetResult();
+                    object outcome = proofTask.GetType().GetProperty("Result")!.GetValue(proofTask)!;
+                    Require(outcome.ToString() == "OptOut", "Expected Opt-Out proof, observed " + outcome);
+                }
                 DnsResourceRecord[] fresh = [Ds(child, ChildZone)];
                 FixtureClient client = variant is 1 or 2 ? new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent)])) : new();
                 ResponseCache cache = new(DSResponse(DnsResponseCode.NoError, authority: authority.ToArray()));
