@@ -14,8 +14,8 @@ internal static partial class ResolverPolicyQualification
     private static byte[] Seed(string zone, string algorithm)
         => System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(algorithm + ":" + zone.ToLowerInvariant()));
 
-    private static MLDsaPrivateKeyParameters MlKey(string zone)
-        => MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_44, Seed(zone, "ML-DSA-44"));
+    private static MLDsaPrivateKeyParameters MlKey(string zone, int generation = 0)
+        => MLDsaPrivateKeyParameters.FromSeed(MLDsaParameters.ml_dsa_44, Seed(zone, generation == 0 ? "ML-DSA-44" : "ML-DSA-44:" + generation));
 
     private static Ed25519PrivateKeyParameters EdKey(string zone)
         => new(Seed(zone, "Ed25519"), 0);
@@ -32,9 +32,9 @@ internal static partial class ResolverPolicyQualification
             throw new InvalidOperationException(message);
     }
 
-    private static DnsResourceRecord Key(DnssecAlgorithm algorithm, string zone = Zone, DnsClass cls = DnsClass.IN, DnsDnsKeyFlag flags = DnsDnsKeyFlag.ZoneKey)
+    private static DnsResourceRecord Key(DnssecAlgorithm algorithm, string zone = Zone, DnsClass cls = DnsClass.IN, DnsDnsKeyFlag flags = DnsDnsKeyFlag.ZoneKey, int generation = 0)
     {
-        byte[] raw = algorithm == DnssecAlgorithm.MLDSA44 ? MlKey(zone).GetPublicKeyEncoded() : EdKey(zone).GeneratePublicKey().GetEncoded();
+        byte[] raw = algorithm == DnssecAlgorithm.MLDSA44 ? MlKey(zone, generation).GetPublicKeyEncoded() : EdKey(zone).GeneratePublicKey().GetEncoded();
         return new DnsResourceRecord(zone, DnsResourceRecordType.DNSKEY, cls, Ttl, new DnsDNSKEYRecordData(flags, 3, algorithm, DnssecPublicKey.Parse(algorithm, raw)));
     }
 
@@ -74,17 +74,17 @@ internal static partial class ResolverPolicyQualification
         return result;
     }
 
-    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false, byte? labels = null)
+    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false, byte? labels = null, int generation = 0, bool expired = false)
     {
         DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
         DnsResourceRecord first = rrset[0];
-        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, labels ?? DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
+        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, labels ?? DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, expired ? Now - 3600 : Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
         Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), rrset, out byte[] input, out _), "Fixture canonicalisation failed.");
         byte[] signature;
         if (data.Algorithm == DnssecAlgorithm.MLDSA44)
         {
             MLDsaSigner signer = new(MLDsaParameters.ml_dsa_44, true);
-            signer.Init(true, MlKey(key.Name));
+            signer.Init(true, MlKey(key.Name, generation));
             signer.BlockUpdate(input, 0, input.Length);
             signature = signer.GenerateSignature();
         }
@@ -581,6 +581,106 @@ internal static partial class ResolverPolicyQualification
         });
     }
 
+    private static void RolloverQualification(Action<string, Action> check)
+    {
+        foreach (bool validMl in new[] { false, true })
+        foreach (bool reverse in new[] { false, true })
+        {
+            check($"Signature order: valid ML-DSA={validMl}, reversed={reverse}", () =>
+            {
+                DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord[] records = Mx();
+                DnsResourceRecord[] signatures = [Sign(records, ml, corrupt: !validMl), Sign(records, ed)];
+                if (reverse)
+                    Array.Reverse(signatures);
+                Validate(records, signatures, [ml, ed], Policy(true), validMl);
+                Require(signatures.Single(r => ((DnsRRSIGRecordData)r.RDATA).Algorithm == DnssecAlgorithm.ED25519).DnssecStatus != DnssecStatus.Secure,
+                    "Classical signature authenticated under strict policy.");
+            });
+        }
+
+        foreach (bool reverse in new[] { false, true })
+        {
+            check($"DNSKEY rollover: overlapping ML-DSA DS and DNSKEY order reversed={reverse}", () =>
+            {
+                DnsResourceRecord old = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord next = Key(DnssecAlgorithm.MLDSA44, generation: 1);
+                Require(!((DnsDNSKEYRecordData)old.RDATA).PublicKey.RawPublicKey.SequenceEqual(((DnsDNSKEYRecordData)next.RDATA).PublicKey.RawPublicKey), "Rollover keys must differ.");
+                DnsResourceRecord[] keys = [old, next];
+                DnsResourceRecord[] ds = [Ds(old), Ds(next)];
+                DnsResourceRecord[] signatures = [Sign(keys, old), Sign(keys, next, generation: 1)];
+                if (reverse)
+                {
+                    Array.Reverse(keys);
+                    Array.Reverse(ds);
+                    Array.Reverse(signatures);
+                }
+                FixtureClient client = new(KeyResponse(keys, signatures));
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+                IReadOnlyList<DnsResourceRecord> result = RetrieveKeys(ds, client, new DnsCache(), policy, new());
+                Require(policy[Zone] && client.Requests == 1 && result.Count(r => r.Type == DnsResourceRecordType.DNSKEY && r.DnssecStatus == DnssecStatus.Secure) == 2, "Overlapping rollover RRset was not authenticated.");
+            });
+        }
+
+        foreach (bool validReplacement in new[] { false, true })
+        {
+            check($"DNSKEY rollover: new DS invalidates old cache, valid replacement={validReplacement}", () =>
+            {
+                DnsResourceRecord old = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord[] oldKeys = [old];
+                DnsResourceRecord oldSig = Sign(oldKeys, old);
+                Validate(oldKeys, [oldSig], oldKeys, Policy(true), true);
+                DnsCache cache = new();
+                cache.CacheResponse(KeyResponse(oldKeys, oldSig));
+                DnsResourceRecord next = Key(DnssecAlgorithm.MLDSA44, generation: 1);
+                DnsResourceRecord[] fresh = [next];
+                FixtureClient client = new(KeyResponse(fresh, Sign(fresh, next, corrupt: !validReplacement, generation: 1)));
+                Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+                bool rejected = false;
+                try
+                {
+                    IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(next)], client, cache, policy, new());
+                    Require(result.Any(r => ReferenceEquals(r, next)) && policy[Zone], "New DNSKEY was not authenticated.");
+                }
+                catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
+                Require(rejected != validReplacement && client.Requests == 1 && policy.ContainsKey(Zone) == validReplacement, "Incorrect key rollover outcome.");
+                Require(old.DnssecStatus == DnssecStatus.Secure && oldSig.DnssecStatus == DnssecStatus.Secure, "Rollover mutated original cache records.");
+            });
+        }
+
+        check("DNSKEY rollover: classical-only cache cannot authenticate new ML-DSA DS", () =>
+        {
+            DnsResourceRecord[] old = [Key(DnssecAlgorithm.ED25519)];
+            DnsResourceRecord signature = Sign(old, old[0]);
+            Validate(old, [signature], old, Policy(false), true);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(old, signature));
+            DnsResourceRecord[] fresh = [Key(DnssecAlgorithm.MLDSA44), Key(DnssecAlgorithm.ED25519)];
+            FixtureClient client = new(KeyResponse(fresh, Sign(fresh, fresh[0])));
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(fresh[0]), Ds(fresh[1])], client, cache, policy, new());
+            Require(policy[Zone] && client.Requests == 1 && result.Any(r => ReferenceEquals(r, fresh[0])), "Algorithm rollover reused classical-only cache.");
+        });
+
+        check("DNSKEY cache: expired ML-DSA signature requires fresh authentication", () =>
+        {
+            DnsResourceRecord[] old = [Key(DnssecAlgorithm.MLDSA44)];
+            DnsResourceRecord expired = Sign(old, old[0], expired: true);
+            // Model a previously authenticated cache entry whose signature has since expired.
+            old[0].SetDnssecStatus(DnssecStatus.Secure);
+            expired.SetDnssecStatus(DnssecStatus.Secure);
+            DnsCache cache = new();
+            cache.CacheResponse(KeyResponse(old, expired));
+            DnsResourceRecord[] fresh = [Key(DnssecAlgorithm.MLDSA44)];
+            FixtureClient client = new(KeyResponse(fresh, Sign(fresh, fresh[0])));
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
+            IReadOnlyList<DnsResourceRecord> result = RetrieveKeys([Ds(old[0])], client, cache, policy, new());
+            Require(policy[Zone] && client.Requests == 1 && result.Any(r => ReferenceEquals(r, fresh[0])), "Expired signature established strict authentication.");
+            Require(expired.DnssecStatus == DnssecStatus.Secure, "Reauthentication mutated cached status.");
+        });
+    }
+
     private static void CrossZoneQualification(Action<string, Action> check)
     {
         const string targetZone = "other.example.net";
@@ -865,6 +965,7 @@ internal static partial class ResolverPolicyQualification
         CacheAndProofQualification(check);
         TransitionQualification(check);
         CrossZoneQualification(check);
+        RolloverQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
