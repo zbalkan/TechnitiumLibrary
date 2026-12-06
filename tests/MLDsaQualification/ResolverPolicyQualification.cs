@@ -668,10 +668,11 @@ internal static partial class ResolverPolicyQualification
             DnsResourceRecord[] old = [Key(DnssecAlgorithm.MLDSA44)];
             DnsResourceRecord expired = Sign(old, old[0], expired: true);
             // Model a previously authenticated cache entry whose signature has since expired.
-            old[0].SetDnssecStatus(DnssecStatus.Secure);
-            expired.SetDnssecStatus(DnssecStatus.Secure);
+            DnsDatagram cachedResponse = KeyResponse(old, expired);
+            cachedResponse.SetDnssecStatusForAllRecords(DnssecStatus.Secure);
+            Require(old[0].DnssecStatus == DnssecStatus.Secure && expired.DnssecStatus == DnssecStatus.Secure, "Cache fixture status was not established.");
             DnsCache cache = new();
-            cache.CacheResponse(KeyResponse(old, expired));
+            cache.CacheResponse(cachedResponse);
             DnsResourceRecord[] fresh = [Key(DnssecAlgorithm.MLDSA44)];
             FixtureClient client = new(KeyResponse(fresh, Sign(fresh, fresh[0])));
             Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase);
