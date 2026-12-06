@@ -205,7 +205,35 @@ Check("RRSIG wire round trip", () =>
 if (args.Contains("--network-qualification"))
     ResolverPolicyQualification.RunNetwork(Check);
 else
+{
+    Check("Concurrent verification using shared public key", () =>
+    {
+        Parallel.For(0, 4000, i =>
+        {
+            byte[] candidate = signature;
+            if ((i & 1) != 0)
+            {
+                candidate = (byte[])signature.Clone();
+                candidate[i % candidate.Length] ^= 1;
+            }
+
+            Require(verifier.IsSignatureValid(expectedInput, candidate, default) == ((i & 1) == 0), "Concurrent verification produced an incorrect result.");
+        });
+    });
+
+    Check("Fixed-length malformed signatures", () =>
+    {
+        Random random = new(204);
+        byte[] candidate = new byte[signature.Length];
+        for (int i = 0; i < 2000; i++)
+        {
+            random.NextBytes(candidate);
+            Require(!verifier.IsSignatureValid(expectedInput, candidate, default), "Malformed signature accepted.");
+        }
+    });
+
     ResolverPolicyQualification.Run(Check);
+}
 
 Console.WriteLine($"ML-DSA qualification: {passed} passed, {failed} failed.");
 return failed == 0 ? 0 : 1;
