@@ -2901,9 +2901,9 @@ namespace TechnitiumLibrary.Net.Dns
                 }
                 else
                 {
-                    //signer's name is not related to last DS record; use its own configured anchor if applicable.
+                    //When a strict configured anchor selected the starting zone, retain other applicable anchors.
                     IReadOnlyList<DnsResourceRecord> signerAnchor = ROOT_TRUST_ANCHORS;
-                    if (dnsClient._trustAnchors is not null)
+                    if (anchorKeys.Count > 0)
                     {
                         string domain = signersName;
                         while (domain is not null)
@@ -2952,7 +2952,11 @@ namespace TechnitiumLibrary.Net.Dns
                         {
                             foreach (DnsResourceRecord rrsigRecord in response.Answer)
                             {
-                                if ((rrsigRecord.Type != DnsResourceRecordType.RRSIG) || (rrsigRecord.DnssecStatus != DnssecStatus.Secure))
+                                if (rrsigRecord.Type != DnsResourceRecordType.RRSIG)
+                                    continue;
+
+                                //Do not impose proof obligations from signatures excluded by strict ML-DSA authentication.
+                                if ((rrsigRecord.DnssecStatus != DnssecStatus.Secure) && mldsaRequirements.ContainsValue(true))
                                     continue;
 
                                 if (DnsRRSIGRecordData.IsWildcard(rrsigRecord, out string nextCloserName))
@@ -3477,11 +3481,17 @@ namespace TechnitiumLibrary.Net.Dns
         private static bool CrossesKnownMldsaBoundary(DnsResourceRecord record, string signer, Dictionary<string, bool> mldsaRequirements)
         {
             if (record.Type == DnsResourceRecordType.NSEC3)
-                return !string.Equals(DnsCache.GetParentZone(record.Name, true), signer, StringComparison.OrdinalIgnoreCase);
+            {
+                string zone = DnsCache.GetParentZone(record.Name, true);
+                return !string.Equals(zone, signer, StringComparison.OrdinalIgnoreCase) &&
+                    ((mldsaRequirements.TryGetValue(signer, out bool strictNsec3Signer) && strictNsec3Signer) ||
+                    (mldsaRequirements.TryGetValue(zone, out bool strictNsec3Zone) && strictNsec3Zone));
+            }
 
             string domain = GetAuthorityLookupName(record);
             if (!IsWithinZone(domain, signer))
-                return true; //DS and parent-side NSEC cannot be authenticated by the child itself
+                return (mldsaRequirements.TryGetValue(signer, out bool strictSigner) && strictSigner) ||
+                    (mldsaRequirements.TryGetValue(domain, out bool strictZone) && strictZone); //strict parent-side authority
 
             //A known strict zone cannot be replaced by an ancestor's signature.
             //This does not discover previously unknown delegation boundaries.
@@ -3527,10 +3537,13 @@ namespace TechnitiumLibrary.Net.Dns
 
             foreach (DnsResourceRecord dnsKeyRecord in dnsKeyRecords)
             {
-                if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class))
+                if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
                     continue;
 
                 DnsDNSKEYRecordData dnsKey = dnsKeyRecord.RDATA as DnsDNSKEYRecordData;
+
+                if ((dnsKey.Algorithm == DnssecAlgorithm.MLDSA44) && (!dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class)))
+                    continue;
 
                 if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
                     continue; //cannot use revoked DNSKEY to validate the DNSKEY response
@@ -3542,7 +3555,7 @@ namespace TechnitiumLibrary.Net.Dns
 
                 foreach (DnsResourceRecord dsRecord in lastDSRecords)
                 {
-                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != @class))
+                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || ((dnsKey.Algorithm == DnssecAlgorithm.MLDSA44) && (dsRecord.Class != @class)))
                         continue;
 
                     DnsDSRecordData ds = dsRecord.RDATA as DnsDSRecordData;
@@ -4215,7 +4228,7 @@ namespace TechnitiumLibrary.Net.Dns
                             if ((mldsaRequirements is not null) && CrossesKnownMldsaBoundary(record, signersName, mldsaRequirements))
                                 continue;
 
-                            if (!signersNames.Exists(name => name.Equals(signersName, StringComparison.OrdinalIgnoreCase)))
+                            if (!signersNames.Contains(signersName))
                                 signersNames.Add(signersName);
 
                             break;
@@ -4238,7 +4251,7 @@ namespace TechnitiumLibrary.Net.Dns
                     {
                         string signersName = record.Name;
 
-                        if (!signersNames.Exists(name => name.Equals(signersName, StringComparison.OrdinalIgnoreCase)))
+                        if (!signersNames.Contains(signersName))
                             signersNames.Add(signersName);
                     }
                 }
