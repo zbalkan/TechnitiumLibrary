@@ -483,6 +483,18 @@ internal static partial class ResolverPolicyQualification
 
     private static void AuthorityQualification(Action<string, Action> check)
     {
+        check("Authority: strict policy boundary checks do not alter the classical path", () =>
+        {
+            MethodInfo method = typeof(DnsClient).GetMethod("CrossesKnownMldsaBoundary", BindingFlags.NonPublic | BindingFlags.Static)!;
+            DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+            DnsResourceRecord ds = Ds(child, ChildZone);
+            Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = false };
+            Require(!(bool)method.Invoke(null, [ds, ChildZone, policy])!, "ML-DSA authority restriction applied to a classical-only policy.");
+            policy[Zone] = true;
+            Require((bool)method.Invoke(null, [ds, ChildZone, policy])!, "Strict parent-side authority restriction was lost.");
+            Require(!(bool)method.Invoke(null, [ds, Zone, policy])!, "Strict parent-side DS authority was rejected.");
+        });
+
         foreach (bool includeValidChildSignature in new[] { false, true })
         {
             check(includeValidChildSignature ? "Authority: valid child signature survives irrelevant ancestor signature" : "Authority: known strict child rejects ancestor signature", () =>

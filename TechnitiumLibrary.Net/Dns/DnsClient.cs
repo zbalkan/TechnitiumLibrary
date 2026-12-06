@@ -3480,18 +3480,15 @@ namespace TechnitiumLibrary.Net.Dns
 
         private static bool CrossesKnownMldsaBoundary(DnsResourceRecord record, string signer, Dictionary<string, bool> mldsaRequirements)
         {
+            if (!mldsaRequirements.ContainsValue(true))
+                return false;
+
             if (record.Type == DnsResourceRecordType.NSEC3)
-            {
-                string zone = DnsCache.GetParentZone(record.Name, true);
-                return !string.Equals(zone, signer, StringComparison.OrdinalIgnoreCase) &&
-                    ((mldsaRequirements.TryGetValue(signer, out bool strictNsec3Signer) && strictNsec3Signer) ||
-                    (mldsaRequirements.TryGetValue(zone, out bool strictNsec3Zone) && strictNsec3Zone));
-            }
+                return !string.Equals(DnsCache.GetParentZone(record.Name, true), signer, StringComparison.OrdinalIgnoreCase);
 
             string domain = GetAuthorityLookupName(record);
             if (!IsWithinZone(domain, signer))
-                return (mldsaRequirements.TryGetValue(signer, out bool strictSigner) && strictSigner) ||
-                    (mldsaRequirements.TryGetValue(domain, out bool strictZone) && strictZone); //strict parent-side authority
+                return true; //DS and parent-side NSEC cannot be authenticated by the child itself
 
             //A known strict zone cannot be replaced by an ancestor's signature.
             //This does not discover previously unknown delegation boundaries.
@@ -3537,13 +3534,10 @@ namespace TechnitiumLibrary.Net.Dns
 
             foreach (DnsResourceRecord dnsKeyRecord in dnsKeyRecords)
             {
-                if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
+                if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class))
                     continue;
 
                 DnsDNSKEYRecordData dnsKey = dnsKeyRecord.RDATA as DnsDNSKEYRecordData;
-
-                if ((dnsKey.Algorithm == DnssecAlgorithm.MLDSA44) && (!dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class)))
-                    continue;
 
                 if (dnsKey.Flags.HasFlag(DnsDnsKeyFlag.Revoke))
                     continue; //cannot use revoked DNSKEY to validate the DNSKEY response
@@ -3555,7 +3549,7 @@ namespace TechnitiumLibrary.Net.Dns
 
                 foreach (DnsResourceRecord dsRecord in lastDSRecords)
                 {
-                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || ((dnsKey.Algorithm == DnssecAlgorithm.MLDSA44) && (dsRecord.Class != @class)))
+                    if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != @class))
                         continue;
 
                     DnsDSRecordData ds = dsRecord.RDATA as DnsDSRecordData;
