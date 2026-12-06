@@ -5589,16 +5589,25 @@ namespace TechnitiumLibrary.Net.Dns
                     if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse).Count == 0))
                         return cacheResponse;
 
-                    //A cache entry does not establish authentication under a newly configured ML-DSA anchor.
-                    //Revalidate isolated record state under the current anchors; keep the original TTLs.
-                    DnsDatagram candidate = new DnsDatagram(cacheResponse.Identifier, true, cacheResponse.OPCODE,
-                        cacheResponse.AuthoritativeAnswer, cacheResponse.Truncation, cacheResponse.RecursionDesired,
-                        cacheResponse.RecursionAvailable, false, cacheResponse.CheckingDisabled, cacheResponse.RCODE,
-                        cacheResponse.Question, CloneRecordsForValidation(cacheResponse.Answer),
-                        CloneRecordsForValidation(cacheResponse.Authority), CloneRecordsForValidation(cacheResponse.Additional));
+                    //Use the checking-enabled cache view to preserve cached validation failures.
+                    DnsDatagram checkedRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+                        DnsResponseCode.NoError, [q], null, null, null, _udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK,
+                        _advancedForwardingClientSubnet ? null : EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(_eDnsClientSubnet));
+                    if (_advancedForwardingClientSubnet)
+                        checkedRequest.SetShadowEDnsClientSubnetOption(_eDnsClientSubnet, true);
 
-                    if ((candidate.RCODE == DnsResponseCode.NoError) || (candidate.RCODE == DnsResponseCode.NxDomain))
+                    cacheResponse = await QueryCacheAsync(_cache, checkedRequest);
+                    if (cacheResponse is not null)
                     {
+                        if ((cacheResponse.RCODE != DnsResponseCode.NoError) && (cacheResponse.RCODE != DnsResponseCode.NxDomain))
+                            return cacheResponse;
+
+                        //Revalidate isolated record state under the current anchors; keep the original TTLs.
+                        DnsDatagram candidate = new DnsDatagram(cacheResponse.Identifier, true, cacheResponse.OPCODE,
+                            cacheResponse.AuthoritativeAnswer, cacheResponse.Truncation, cacheResponse.RecursionDesired,
+                            cacheResponse.RecursionAvailable, false, cacheResponse.CheckingDisabled, cacheResponse.RCODE,
+                            cacheResponse.Question, CloneRecordsForValidation(cacheResponse.Answer),
+                            CloneRecordsForValidation(cacheResponse.Authority), CloneRecordsForValidation(cacheResponse.Additional));
                         try
                         {
                             await DnssecValidateResponseAsync(candidate, GetTrustAnchorsFor(candidate), this, _cache, _udpPayloadSize, null, cancellationToken);
