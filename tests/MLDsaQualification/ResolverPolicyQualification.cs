@@ -74,11 +74,11 @@ internal static class ResolverPolicyQualification
         return result;
     }
 
-    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false)
+    private static DnsResourceRecord Sign(DnsResourceRecord[] rrset, DnsResourceRecord key, bool corrupt = false, byte? labels = null)
     {
         DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
         DnsResourceRecord first = rrset[0];
-        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
+        DnsRRSIGRecordData Header(byte[] sig) => new(first.Type, data.Algorithm, labels ?? DnsRRSIGRecordData.GetLabelCount(first.Name), Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, key.Name, sig);
         Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), rrset, out byte[] input, out _), "Fixture canonicalisation failed.");
         byte[] signature;
         if (data.Algorithm == DnssecAlgorithm.MLDSA44)
@@ -378,6 +378,8 @@ internal static class ResolverPolicyQualification
     private sealed class HierarchyClient : DnsClient
     {
         private readonly Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> _responses;
+        internal int AddressRequests { get; private set; }
+
         internal HierarchyClient(Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses) : base(System.Net.IPAddress.Loopback)
         {
             _responses = responses;
@@ -387,6 +389,9 @@ internal static class ResolverPolicyQualification
         protected override Task<DnsDatagram> InternalResolveAsync(DnsDatagram request, Func<DnsDatagram, CancellationToken, Task<DnsDatagram>> getValidatedResponseAsync = null, bool doNotReorderNameServers = false, ResolverContext context = null, CancellationToken cancellationToken = default)
         {
             DnsQuestionRecord question = request.Question[0];
+            if (question.Type == DnsResourceRecordType.A)
+                AddressRequests++;
+
             if (!_responses.TryGetValue((question.Name.ToLowerInvariant(), question.Type), out var make))
                 throw new InvalidOperationException("Unexpected fixture query: " + question);
             DnsDatagram response = make();
@@ -564,6 +569,110 @@ internal static class ResolverPolicyQualification
         });
     }
 
+    private static void CacheAndProofQualification(Action<string, Action> check)
+    {
+        foreach (bool staleClassical in new[] { false, true })
+        {
+            check(staleClassical ? "Forwarding cache: classical authentication cannot override configured strict anchor" : "Forwarding cache: valid strict response reauthenticates without address query", () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.ED25519);
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                DnsResourceRecord[] old = [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))];
+                DnsResourceRecord signature = Sign(old, staleClassical ? parent : child);
+                Validate(old, [signature], [parent, child], new(StringComparer.OrdinalIgnoreCase) { [Zone] = false, [ChildZone] = !staleClassical }, true);
+                DnsCache cache = new();
+                cache.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false, DnsResponseCode.NoError, [new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)], [.. old, signature]));
+                Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses = new()
+                {
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44, ChildZone)], child),
+                    [(Host, DnsResourceRecordType.A)] = () => SignedResponse(Host, DnsResourceRecordType.A,
+                        [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.2")))], child)
+                };
+                HierarchyClient client = new(responses) { Cache = cache };
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+                for (int i = 0; i < 2; i++)
+                {
+                    DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                    DnsResourceRecord answer = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
+                    Require(answer.DnssecStatus == DnssecStatus.Secure && ((DnsARecordData)answer.RDATA).Address.ToString() == (staleClassical ? "192.0.2.2" : "192.0.2.1"), "Incorrect cached forwarding authentication.");
+                    Require(client.AddressRequests == (staleClassical ? 1 : 0), "Unexpected network fallback or repeated address retrieval.");
+                }
+                Require(old[0].DnssecStatus == DnssecStatus.Secure && signature.DnssecStatus == DnssecStatus.Secure, "Original cache records were mutated.");
+            });
+        }
+
+        foreach (bool wildcardMl in new[] { false, true })
+        {
+            check(wildcardMl ? "Wildcard: accepted ML-DSA expansion still requires denial proof" : "Wildcard: rejected classical signature imposes no proof obligation", () =>
+            {
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                DnsResourceRecord ed = Key(DnssecAlgorithm.ED25519, ChildZone);
+                DnsResourceRecord[] records = [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))];
+                byte labels = (byte)(DnsRRSIGRecordData.GetLabelCount(Host) - 1);
+                Dictionary<(string, DnsResourceRecordType), Func<DnsDatagram>> responses = new()
+                {
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(DnssecAlgorithm.MLDSA44, ChildZone), Key(DnssecAlgorithm.ED25519, ChildZone)], child),
+                    [(Host, DnsResourceRecordType.A)] = () => new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false, DnsResponseCode.NoError,
+                        [new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)],
+                        wildcardMl ? [.. records, Sign(records, child, labels: labels)] : [.. records, Sign(records, child), Sign(records, ed, labels: labels)])
+                };
+                HierarchyClient client = new(responses);
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(child, ChildZone).RDATA);
+                bool rejected = false;
+                try
+                {
+                    DnsDatagram response = client.ResolveAsync(new DnsQuestionRecord(Host, DnsResourceRecordType.A, DnsClass.IN)).GetAwaiter().GetResult();
+                    Require(response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus == DnssecStatus.Secure, "Unexpected wildcard response state.");
+                }
+                catch (Exception ex) when (ex.GetType().Name == "DnsClientResponseDnssecValidationException") { rejected = true; }
+                Require(rejected == wildcardMl, "Incorrect wildcard proof obligation.");
+            });
+        }
+
+        foreach (int variant in new[] { 0, 1, 2, 3 })
+        {
+            check(new[] { "NSEC3: valid strict denial", "NSEC3: mixed salt cannot establish delegation denial", "NSEC3: mixed iteration count cannot establish delegation denial", "NSEC3: valid Opt-Out DS denial" }[variant], () =>
+            {
+                DnsResourceRecord parent = Key(DnssecAlgorithm.MLDSA44);
+                DnsResourceRecord child = Key(DnssecAlgorithm.MLDSA44, ChildZone);
+                // Independent SHA-1 over canonical wire names (RFC 5155, zero iterations and empty salt).
+                const string childHash = "g0eulmkep4m2dkl2bg4poc72aco2jp6m";
+                const string otherHash = "748m1n29pjobdd4tjv2qgb97pdp9doj0";
+                const string apexHash = "onib9mgub9h0rml3cdf5bgrj59dkjhvk";
+                DnsResourceRecord Nsec3(string hash, byte[] salt, ushort iterations, DnssecNSEC3Flags flags, DnsResourceRecordType[] types, string next)
+                    => new(hash + "." + Zone, DnsResourceRecordType.NSEC3, DnsClass.IN, Ttl, new DnsNSEC3RecordData(DnssecNSEC3HashAlgorithm.SHA1, flags, iterations, salt, DnsNSEC3RecordData.GetHashedOwnerNameFrom(next), types));
+                DnsResourceRecord first = Nsec3(otherHash, [], 0, DnssecNSEC3Flags.None, [DnsResourceRecordType.NS], childHash);
+                DnsResourceRecord proof = variant == 3
+                    ? Nsec3(apexHash, [], 0, DnssecNSEC3Flags.OptOut, [DnsResourceRecordType.SOA, DnsResourceRecordType.NS, DnsResourceRecordType.DNSKEY, DnsResourceRecordType.RRSIG], apexHash)
+                    : Nsec3(childHash, variant == 1 ? [1] : [], variant == 2 ? (ushort)1 : (ushort)0, DnssecNSEC3Flags.None, [DnsResourceRecordType.NS], otherHash);
+                DnsResourceRecord soa = new(Zone, DnsResourceRecordType.SOA, DnsClass.IN, Ttl, new DnsSOARecordData("ns.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, Ttl));
+                List<DnsResourceRecord> authority = [soa, Sign([soa], parent)];
+                if (variant is 1 or 2)
+                {
+                    authority.Add(first);
+                    authority.Add(Sign([first], parent));
+                }
+                authority.Add(proof);
+                authority.Add(Sign([proof], parent));
+                DnsResourceRecord[] fresh = [Ds(child, ChildZone)];
+                FixtureClient client = variant is 1 or 2 ? new(DSResponse(DnsResponseCode.NoError, [.. fresh, Sign(fresh, parent)])) : new();
+                ResponseCache cache = new(DSResponse(DnsResponseCode.NoError, authority: authority.ToArray()));
+                IReadOnlyList<DnsResourceRecord> result = RetrieveDS([parent], client, cache, true, new());
+                Require(variant is 1 or 2 ? result is not null && result.Count == 1 && client.Requests == 1 : result is null && client.Requests == 0, "Incorrect NSEC3 proof outcome.");
+            });
+        }
+
+        check("NSEC: authenticated strict NXDOMAIN proves DS absence", () =>
+        {
+            DnsResourceRecord parent = Key(DnssecAlgorithm.MLDSA44);
+            DnsResourceRecord soa = new(Zone, DnsResourceRecordType.SOA, DnsClass.IN, Ttl, new DnsSOARecordData("ns.example.com", "hostmaster.example.com", 1, 3600, 600, 86400, Ttl));
+            DnsResourceRecord nsec = new(Zone, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl, new DnsNSECRecordData("zzz.example.com", [DnsResourceRecordType.SOA, DnsResourceRecordType.NS, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG, DnsResourceRecordType.DNSKEY]));
+            FixtureClient client = new();
+            ResponseCache cache = new(DSResponse(DnsResponseCode.NxDomain, authority: [soa, Sign([soa], parent), nsec, Sign([nsec], parent)]));
+            Require(RetrieveDS([parent], client, cache, true, new()) is null && client.Requests == 0, "Authenticated NXDOMAIN was not accepted.");
+        });
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
@@ -571,6 +680,7 @@ internal static class ResolverPolicyQualification
         ClassicalQualification(check);
         ForwardingQualification(check);
         AuthorityQualification(check);
+        CacheAndProofQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);

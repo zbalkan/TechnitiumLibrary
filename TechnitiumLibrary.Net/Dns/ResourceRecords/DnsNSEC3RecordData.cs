@@ -120,6 +120,69 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
 
         internal static async Task<DnssecProofOfNonExistence> GetValidatedProofOfNonExistenceAsync(IReadOnlyList<DnsResourceRecord> nsec3Records, string domain, DnsResourceRecordType type, bool wildcardAnswerValidation, string wildcardNextCloserName, string wildcardZoneName, DnsClient.ResolverContext context = null)
         {
+            //RFC 5155 sections 8.1 and 8.2: ignore unsupported algorithms and flags.
+            //A proof must use one zone and one set of hash parameters. Inconsistent parameters
+            //within that zone may be treated as bogus rather than combining unrelated hashes.
+            string proofZone = wildcardAnswerValidation ? wildcardZoneName : null;
+            List<DnsResourceRecord> proofRecords = new List<DnsResourceRecord>();
+            DnsNSEC3RecordData parameters = null;
+            bool mixedParameters = false;
+
+            foreach (DnsResourceRecord record in nsec3Records)
+            {
+                if (record.RDATA is not DnsNSEC3RecordData nsec3)
+                    continue;
+
+                if ((nsec3._hashAlgorithm != DnssecNSEC3HashAlgorithm.SHA1) || ((nsec3._flags != DnssecNSEC3Flags.None) && (nsec3._flags != DnssecNSEC3Flags.OptOut)))
+                    continue;
+
+                string zone = GetHashedOwnerNameZoneNameFrom(record.Name);
+                if (wildcardAnswerValidation)
+                {
+                    if (!zone.Equals(proofZone, StringComparison.OrdinalIgnoreCase))
+                        continue;
+                }
+                else
+                {
+                    if ((type == DnsResourceRecordType.DS) && zone.Equals(domain, StringComparison.OrdinalIgnoreCase))
+                        continue; //the DS is on the parent's side of the zone cut
+
+                    if ((zone.Length > 0) && !domain.Equals(zone, StringComparison.OrdinalIgnoreCase) && !domain.EndsWith("." + zone, StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if ((proofZone is null) || (zone.Length > proofZone.Length))
+                    {
+                        proofZone = zone;
+                        proofRecords.Clear();
+                        parameters = null;
+                        mixedParameters = false;
+                    }
+                    else if (!zone.Equals(proofZone, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                }
+
+                if (parameters is null)
+                {
+                    parameters = nsec3;
+                }
+                else if ((nsec3._iterations != parameters._iterations) || !nsec3._salt.AsSpan().SequenceEqual(parameters._salt))
+                {
+                    mixedParameters = true;
+                }
+
+                proofRecords.Add(record);
+            }
+
+            if ((proofRecords.Count == 0) || mixedParameters)
+                return DnssecProofOfNonExistence.NoProof;
+
+            if (parameters._iterations > DnsClient.MAX_NSEC3_ITERATIONS)
+                return DnssecProofOfNonExistence.UnsupportedNSEC3IterationsValue;
+
+            nsec3Records = proofRecords;
+
             //find proof for closest encloser
             string closestEncloser;
             string nextCloserName;
@@ -206,6 +269,9 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
 
                 if (foundClosestEncloserProof)
                     break;
+
+                if (closestEncloser.Equals(proofZone, StringComparison.OrdinalIgnoreCase))
+                    return DnssecProofOfNonExistence.NoProof; //cannot establish a closest encloser above this zone
 
                 nextCloserName = closestEncloser;
                 closestEncloser = GetParentZone(closestEncloser);

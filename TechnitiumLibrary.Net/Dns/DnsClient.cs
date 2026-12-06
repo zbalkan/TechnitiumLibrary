@@ -3476,6 +3476,9 @@ namespace TechnitiumLibrary.Net.Dns
 
         private static bool CrossesKnownMldsaBoundary(DnsResourceRecord record, string signer, Dictionary<string, bool> mldsaRequirements)
         {
+            if (record.Type == DnsResourceRecordType.NSEC3)
+                return !string.Equals(DnsCache.GetParentZone(record.Name, true), signer, StringComparison.OrdinalIgnoreCase);
+
             string domain = GetAuthorityLookupName(record);
             if (!IsWithinZone(domain, signer))
                 return true; //DS and parent-side NSEC cannot be authenticated by the child itself
@@ -3590,9 +3593,7 @@ namespace TechnitiumLibrary.Net.Dns
                 if ((record.Type != DnsResourceRecordType.DNSKEY) && ((record.Type != DnsResourceRecordType.RRSIG) || ((record.RDATA as DnsRRSIGRecordData).TypeCovered != DnsResourceRecordType.DNSKEY)))
                     continue;
 
-                DnsResourceRecord copy = record.CloneAs(record.Type);
-                copy.SetDnssecStatus(DnssecStatus.Unknown, true);
-                answer.Add(copy);
+                answer.Add(CloneRecordForValidation(record));
             }
 
             List<DnsResourceRecord> matchedKeys = FindDsMatchedDnsKeys(answer, dsRecords, question.Name, question.Class, true, out _);
@@ -3778,22 +3779,25 @@ namespace TechnitiumLibrary.Net.Dns
             return await TryGetDSFromResponseAsync(response, question.Name, context);
         }
 
+        private static DnsResourceRecord CloneRecordForValidation(DnsResourceRecord record)
+        {
+            DnsResourceRecord copy = record.CloneAs(record.Type);
+            copy.SetDnssecStatus(DnssecStatus.Unknown, true);
+            return copy;
+        }
+
+        private static List<DnsResourceRecord> CloneRecordsForValidation(IReadOnlyList<DnsResourceRecord> records)
+        {
+            List<DnsResourceRecord> copies = new List<DnsResourceRecord>(records.Count);
+            foreach (DnsResourceRecord record in records)
+                copies.Add(CloneRecordForValidation(record));
+
+            return copies;
+        }
+
         private static DnsDatagram CopyDSResponseForValidation(DnsDatagram response, DnsQuestionRecord question)
         {
-            static List<DnsResourceRecord> CopyRecords(IReadOnlyList<DnsResourceRecord> records)
-            {
-                List<DnsResourceRecord> copies = new List<DnsResourceRecord>(records.Count);
-                foreach (DnsResourceRecord record in records)
-                {
-                    DnsResourceRecord copy = record.CloneAs(record.Type);
-                    copy.SetDnssecStatus(DnssecStatus.Unknown, true);
-                    copies.Add(copy);
-                }
-
-                return copies;
-            }
-
-            return new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, response.RCODE, [question], CopyRecords(response.Answer), CopyRecords(response.Authority));
+            return new DnsDatagram(response.Identifier, true, DnsOpcode.StandardQuery, false, false, false, false, false, false, response.RCODE, [question], CloneRecordsForValidation(response.Answer), CloneRecordsForValidation(response.Authority));
         }
 
         private static async Task<IReadOnlyList<DnsResourceRecord>> GetDSForAsync(string ownerName, DnsClass @class, IReadOnlyList<DnsResourceRecord> currentDnsKeyRecords, DnsClient dnsClient, IDnsCache cache, ushort udpPayloadSize, DnsDatagram originalResponse, Dictionary<string, bool> mldsaRequirements, ResolverContext context = null, CancellationToken cancellationToken = default)
@@ -5574,7 +5578,31 @@ namespace TechnitiumLibrary.Net.Dns
 
                 DnsDatagram cacheResponse = await QueryCacheAsync(_cache, newRequest);
                 if (cacheResponse is not null)
-                    return cacheResponse;
+                {
+                    if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse).Count == 0))
+                        return cacheResponse;
+
+                    //A cache entry does not establish authentication under a newly configured ML-DSA anchor.
+                    //Revalidate isolated record state under the current anchors; keep the original TTLs.
+                    DnsDatagram candidate = new DnsDatagram(cacheResponse.Identifier, true, cacheResponse.OPCODE,
+                        cacheResponse.AuthoritativeAnswer, cacheResponse.Truncation, cacheResponse.RecursionDesired,
+                        cacheResponse.RecursionAvailable, false, cacheResponse.CheckingDisabled, cacheResponse.RCODE,
+                        cacheResponse.Question, CloneRecordsForValidation(cacheResponse.Answer),
+                        CloneRecordsForValidation(cacheResponse.Authority), CloneRecordsForValidation(cacheResponse.Additional));
+
+                    if ((candidate.RCODE == DnsResponseCode.NoError) || (candidate.RCODE == DnsResponseCode.NxDomain))
+                    {
+                        try
+                        {
+                            await DnssecValidateResponseAsync(candidate, GetTrustAnchorsFor(candidate), this, _cache, _udpPayloadSize, null, cancellationToken);
+                            return SanitizeResponseAfterDnssecValidation(candidate);
+                        }
+                        catch (DnsClientResponseDnssecValidationException)
+                        {
+                            //Insufficient cached evidence; continue with normal resolution.
+                        }
+                    }
+                }
 
                 try
                 {
