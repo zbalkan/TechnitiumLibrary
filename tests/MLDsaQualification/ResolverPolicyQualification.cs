@@ -956,6 +956,48 @@ internal static partial class ResolverPolicyQualification
         });
     }
 
+    private static void CacheLifetimeQualification(Action<string, Action> check)
+    {
+        foreach (bool strict in new[] { false, true })
+        {
+            check("Forwarding cache: remaining lifetime preserved, strict=" + strict, () =>
+            {
+                DnssecAlgorithm algorithm = strict ? DnssecAlgorithm.MLDSA44 : DnssecAlgorithm.ED25519;
+                DnsResourceRecord key = Key(algorithm, ChildZone);
+                DnsResourceRecord[] records = [new(Host, DnsResourceRecordType.A, DnsClass.IN, Ttl, new DnsARecordData(System.Net.IPAddress.Parse("192.0.2.1")))];
+                DnsResourceRecord signature = Sign(records, key);
+                DnsQuestionRecord question = new(Host, DnsResourceRecordType.A, DnsClass.IN);
+                Validate(records, [signature], [key], new(StringComparer.OrdinalIgnoreCase) { [ChildZone] = strict }, true);
+                DnsCache cache = new() { MaximumRecordTtl = 1800 };
+                cache.CacheResponse(new DnsDatagram(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false, DnsResponseCode.NoError, [question], [.. records, signature]));
+                Require(records[0].TTL <= 1800 && signature.TTL <= 1800, "Cache maximum TTL was not applied.");
+
+                // Model remaining cache lifetime without sleeping or changing the signature timestamps.
+                records[0].ResetExpiry(600);
+                signature.ResetExpiry(600);
+                HierarchyClient client = new(new()
+                {
+                    [(ChildZone, DnsResourceRecordType.DNSKEY)] = () => SignedResponse(ChildZone, DnsResourceRecordType.DNSKEY, [Key(algorithm, ChildZone)], key)
+                }) { Cache = cache };
+                client.AddTrustAnchor(ChildZone, (DnsDSRecordData)Ds(key, ChildZone).RDATA);
+
+                for (int i = 0; i < 2; i++)
+                {
+                    uint remaining = records[0].TTL;
+                    uint remainingSignature = signature.TTL;
+                    Require(remaining > 0 && remaining <= 600 && remainingSignature > 0 && remainingSignature <= 600, "Invalid remaining lifetime fixture.");
+                    DnsDatagram response = client.ResolveAsync(question).GetAwaiter().GetResult();
+                    DnsResourceRecord answer = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
+                    DnsResourceRecord rrsig = response.Answer.Single(r => r.Type == DnsResourceRecordType.RRSIG);
+                    Require(answer.DnssecStatus == DnssecStatus.Secure && rrsig.DnssecStatus == DnssecStatus.Secure, "Cached authentication was lost.");
+                    Require(answer.TTL > 0 && answer.TTL <= remaining && rrsig.TTL > 0 && rrsig.TTL <= remainingSignature, "Cached lifetime changed during resolution.");
+                    Require(records[0].TTL <= remaining && signature.TTL <= remainingSignature, "Source cache lifetime changed.");
+                    Require(client.AddressRequests == 0, "Unexpected address retrieval.");
+                }
+            });
+        }
+    }
+
     internal static void Run(Action<string, Action> check)
     {
         CacheQualification(check);
@@ -967,6 +1009,7 @@ internal static partial class ResolverPolicyQualification
         TransitionQualification(check);
         CrossZoneQualification(check);
         RolloverQualification(check);
+        CacheLifetimeQualification(check);
         check("DNSKEY diagnostics: strict DS has no matching ML-DSA key", () =>
         {
             DnsResourceRecord ml = Key(DnssecAlgorithm.MLDSA44);
