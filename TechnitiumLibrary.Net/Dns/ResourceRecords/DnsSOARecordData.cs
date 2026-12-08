@@ -68,11 +68,9 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
 
         public static bool IsZoneUpdateAvailable(uint currentSerial, uint newSerial)
         {
-            //compare using sequence space arithmetic
-            //(i1 < i2 and i2 - i1 > 2^(SERIAL_BITS - 1)) or
-            //(i1 > i2 and i1 -i2 < 2^(SERIAL_BITS - 1))
-
-            return ((newSerial < currentSerial) && ((currentSerial - newSerial) > (uint.MaxValue >> 1))) || ((newSerial > currentSerial) && ((newSerial - currentSerial) < (uint.MaxValue >> 1)));
+            // RFC 1982: ordering is undefined at exactly half the serial space.
+            uint difference = unchecked(newSerial - currentSerial);
+            return (difference != 0u) && (difference < 0x80000000u);
         }
 
         #endregion

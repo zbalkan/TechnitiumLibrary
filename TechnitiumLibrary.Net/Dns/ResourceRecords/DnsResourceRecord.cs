@@ -455,6 +455,18 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
             }
         }
 
+        internal void LimitExpiry(DnsResourceRecord record)
+        {
+            if (_setExpiry && record._setExpiry)
+            {
+                if (record._ttlExpires < _ttlExpires)
+                    _ttlExpires = record._ttlExpires;
+
+                if (record._serveStaleTtlExpires < _serveStaleTtlExpires)
+                    _serveStaleTtlExpires = record._serveStaleTtlExpires;
+            }
+        }
+
         internal void FixNameForNSEC(string wildcardName)
         {
             if (_type != DnsResourceRecordType.NSEC)
@@ -513,10 +525,20 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
             else if (_ttl > maximumTtl)
                 _ttl = maximumTtl; //to help remove record from cache early
 
+            // Re-inserting an authenticated record must not restart its lifetime.
+            bool preserveExpiry = _setExpiry && (_dnssecStatus == DnssecStatus.Secure);
+            DateTime expires = DateTime.UtcNow.AddSeconds(_ttl);
+            if (!preserveExpiry || (expires < _ttlExpires))
+                _ttlExpires = expires;
+
+            DateTime staleExpires = _ttlExpires.AddSeconds(serveStaleTtl);
+            if (!preserveExpiry || (staleExpires < _serveStaleTtlExpires))
+                _serveStaleTtlExpires = staleExpires;
+
             _setExpiry = true;
-            _wasExpiryReset = false;
-            _ttlExpires = DateTime.UtcNow.AddSeconds(_ttl);
-            _serveStaleTtlExpires = _ttlExpires.AddSeconds(serveStaleTtl);
+            if (!preserveExpiry)
+                _wasExpiryReset = false;
+
             _serveStaleAnswerTtl = serveStaleAnswerTtl;
         }
 

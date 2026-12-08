@@ -3242,8 +3242,6 @@ namespace TechnitiumLibrary.Net.Dns
                                 uint remainingValidity = (uint)Math.Max(0, unchecked((int)(rrsig.SignatureExpiration - utc)));
                                 uint signatureTtl = Math.Min(Math.Min(rrsigRecord.TTL, rrsig.OriginalTtl), remainingValidity);
                                 authenticatedTtl = Math.Min(authenticatedTtl, signatureTtl);
-                                rrsigRecord.LimitTtl(authenticatedTtl);
-
                                 foundValidSignature = true;
                                 rrsigRecord.SetDnssecStatus(DnssecStatus.Secure);
                             }
@@ -3284,6 +3282,19 @@ namespace TechnitiumLibrary.Net.Dns
                         {
                             record.LimitTtl(authenticatedTtl);
                             record.SetDnssecStatus(DnssecStatus.Secure);
+                        }
+
+                        // Apply the final bound to all authenticated signatures covering this RRset.
+                        foreach (DnsResourceRecord rrsigRecord in records)
+                        {
+                            if ((rrsigRecord.Type == DnsResourceRecordType.RRSIG) &&
+                                (rrsigRecord.DnssecStatus == DnssecStatus.Secure) &&
+                                (rrsigRecord.Class == rrsetClass) &&
+                                rrsigRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) &&
+                                (((DnsRRSIGRecordData)rrsigRecord.RDATA).TypeCovered == rrsetType))
+                            {
+                                rrsigRecord.LimitTtl(authenticatedTtl);
+                            }
                         }
                     }
                     else if (isAuthoritySection && (rrsetType == DnsResourceRecordType.NS) && (lastExtendedDnsErrorCode == EDnsExtendedDnsErrorCode.RRSIGsMissing))
