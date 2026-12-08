@@ -1,6 +1,6 @@
 # ML-DSA-44 DNSSEC resolver validation — proposed PR description
 
-**Submission draft — do not publish before owner approval and final qualification.**
+**Submission draft — mandatory qualification passed; do not publish before owner approval and prerequisite/attribution confirmation.**
 
 ## Scope and wire profile
 
@@ -39,9 +39,9 @@ All instrumented operations made zero upstream requests. These synthetic warm-ca
 
 The generic DS eligibility correction and DNSKEY/DS identity guards are separated into master-based commits [49a9091](https://github.com/zbalkan/TechnitiumLibrary/commit/49a9091f84d72c3f68a51c574bb3857eade42feb) and [0253190](https://github.com/zbalkan/TechnitiumLibrary/commit/02531900b4ecf4e33561ac86f14d4e8e0667492a). Their focused [qualification](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48163073426) passed 47/47 on each of Linux and Windows. Until these are integrated upstream, the complete stack against master necessarily includes them.
 
-Consolidated implementation: [15c4c9d](https://github.com/zbalkan/TechnitiumLibrary/commit/15c4c9d7403644cbb66fe672a19a6b8cb466e47a). Qualification: [cc19ed9](https://github.com/zbalkan/TechnitiumLibrary/commit/cc19ed9b4474dbd929f0b7ba74f395bd36bf4215). [Mandatory qualification run 48163399689](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48163399689) must be checked before submission.
+Consolidated implementation: [15c4c9d](https://github.com/zbalkan/TechnitiumLibrary/commit/15c4c9d7403644cbb66fe672a19a6b8cb466e47a). Qualification: [cc19ed9](https://github.com/zbalkan/TechnitiumLibrary/commit/cc19ed9b4474dbd929f0b7ba74f395bd36bf4215). [Mandatory qualification run 48163399689](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48163399689) completed successfully: 343/343, including production-tree equivalence verification and a successful Release build.
 
-The historical production-equivalent candidate passed [343 mandatory scenarios](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48157996614): 171 deterministic, 18 isolated recursive, 9 classical differential, 15 targeted mutations, 65 BIND migration and 65 BIND pure ML-DSA. The current candidate adds an explanatory source comment and reorganises the commit ancestry; repeat qualification is required.
+The historical production-equivalent candidate passed [343 mandatory scenarios](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48157996614): 171 deterministic, 18 isolated recursive, 9 classical differential, 15 targeted mutations, 65 BIND migration and 65 BIND pure ML-DSA. The current candidate adds an explanatory source comment and reorganises the commit ancestry. Repeat qualification confirmed all 343 required outcomes: 171/171 deterministic, 18/18 isolated recursive, 9/9 classical differential, 15/15 mutations killed, 65/65 BIND migration and 65/65 BIND pure ML-DSA.
 
 Additional historical evidence: [malformed keys](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48151801257), [policy provenance](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48154146971), [controlled subtraction](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48154994943), [minimal candidate](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48155746284), [anchor ordering](https://github.com/zbalkan/TechnitiumLibrary/actions/runs/48157175640).
 
@@ -51,7 +51,7 @@ Public recursive interoperability remains supplementary: historical direct recur
 
 ## Submission gates (internal; remove before posting)
 
-- Verify final mandatory qualification and production-tree equivalence.
+- Completed: final mandatory qualification and production-tree equivalence.
 - Confirm prerequisite integration strategy with the owner.
 - Confirm the contributor's authority to submit and acceptance of the upstream CONTRIBUTING.md copyright/IPR transfer terms. The existing GPL header is preserved pending that confirmation.
 - Obtain owner approval before modifying PR #70 or its head branch.
