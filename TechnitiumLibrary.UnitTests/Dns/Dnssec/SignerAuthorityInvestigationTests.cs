@@ -105,5 +105,77 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
                 Assert.IsFalse(expectedSecure, ex.Message);
             }
         }
+
+        // Keep unknown-cut observations separate from the already reproduced
+        // known-cut conformance test. The server-side hierarchy is defined,
+        // but the resolver has not yet acquired the child DS on the cold path.
+        [TestMethod]
+        [DataRow(false, false)]
+        [DataRow(false, true)]
+        [DataRow(true, false)]
+        [DataRow(true, true)]
+        public async Task ObserveColdAuthority(bool childSigner, bool childAnchor)
+        {
+            string signer = childSigner ? Child : Parent;
+            FixtureClient client = new(new()
+            {
+                [(Parent, DnsResourceRecordType.DNSKEY)] = () => Reply(Parent, DnsResourceRecordType.DNSKEY, [Key(Parent)], Parent),
+                [(Child, DnsResourceRecordType.DNSKEY)] = () => Reply(Child, DnsResourceRecordType.DNSKEY, [Key(Child)], Child),
+                [(Child, DnsResourceRecordType.DS)] = () => Reply(Child, DnsResourceRecordType.DS,
+                    [new(Child, DnsResourceRecordType.DS, DnsClass.IN, Ttl, Ds(Child))], Parent),
+                [(Second, DnsResourceRecordType.A)] = () => Address(Second, signer)
+            });
+            client.Cache = new DnsCache();
+            client.AddTrustAnchor(Parent, Ds(Parent));
+            if (childAnchor)
+                client.AddTrustAnchor(Child, Ds(Child));
+
+            DnsDatagram response = await client.ResolveAsync(Second, DnsResourceRecordType.A);
+            Assert.AreEqual(DnsResponseCode.NoError, response.RCODE);
+            DnsResourceRecord address = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
+            Assert.AreEqual(Second, address.Name);
+            Assert.AreEqual(IPAddress.Parse("192.0.2.1"), ((DnsARecordData)address.RDATA).Address);
+            // Positive controls must remain secure. For the other cases,
+            // record the actual outcome without selecting an anchor policy.
+            if (childSigner)
+                Assert.AreEqual(DnssecStatus.Secure, address.DnssecStatus);
+            Console.WriteLine($"Cold authority signer={signer}, childAnchor={childAnchor}, status={address.DnssecStatus}, queries={string.Join(",", client.Queries)}");
+        }
+
+        // A delegation's DS belongs to the parent; the child apex A and
+        // DNSKEY RRsets belong to the child. These are separate RRset roles.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ParentSideDsAndChildApexRemainValid(bool warm)
+        {
+            FixtureClient client = new(new()
+            {
+                [(Parent, DnsResourceRecordType.DNSKEY)] = () => Reply(Parent, DnsResourceRecordType.DNSKEY, [Key(Parent)], Parent),
+                [(Child, DnsResourceRecordType.DNSKEY)] = () => Reply(Child, DnsResourceRecordType.DNSKEY, [Key(Child)], Child),
+                [(Child, DnsResourceRecordType.DS)] = () => Reply(Child, DnsResourceRecordType.DS,
+                    [new(Child, DnsResourceRecordType.DS, DnsClass.IN, Ttl, Ds(Child))], Parent),
+                [(Child, DnsResourceRecordType.A)] = () => Address(Child, Child)
+            });
+            client.Cache = new DnsCache();
+            client.AddTrustAnchor(Parent, Ds(Parent));
+            if (warm)
+            {
+                DnsDatagram initial = await client.ResolveAsync(Child, DnsResourceRecordType.A);
+                Assert.AreEqual(DnssecStatus.Secure, initial.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus);
+            }
+
+            DnsDatagram ds = await client.ResolveAsync(Child, DnsResourceRecordType.DS);
+            Assert.AreEqual(DnsResponseCode.NoError, ds.RCODE);
+            Assert.AreEqual(DnssecStatus.Secure, ds.Answer.Single(r => r.Type == DnsResourceRecordType.DS).DnssecStatus);
+            Assert.IsTrue(ds.Answer.Any(r => r.RDATA is DnsRRSIGRecordData sig && sig.TypeCovered == DnsResourceRecordType.DS
+                && sig.SignersName.Equals(Parent, StringComparison.OrdinalIgnoreCase) && r.DnssecStatus == DnssecStatus.Secure));
+
+            DnsDatagram apex = await client.ResolveAsync(Child, DnsResourceRecordType.A);
+            Assert.AreEqual(DnsResponseCode.NoError, apex.RCODE);
+            Assert.AreEqual(DnssecStatus.Secure, apex.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus);
+            Assert.IsTrue(apex.Answer.Any(r => r.RDATA is DnsRRSIGRecordData sig && sig.TypeCovered == DnsResourceRecordType.A
+                && sig.SignersName.Equals(Child, StringComparison.OrdinalIgnoreCase) && r.DnssecStatus == DnssecStatus.Secure));
+        }
     }
 }
