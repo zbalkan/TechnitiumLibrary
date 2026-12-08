@@ -4,7 +4,7 @@ report=$(realpath -m "$1")
 image=$2
 mkdir -p "$report"
 scratch=$(mktemp -d)
-container="classical-bind-$"
+container="classical-bind-${BASHPID}"
 cleanup() {
   # Copy only explicit public evidence and named logs, never the private-key workspace.
   for server in root parent child; do
