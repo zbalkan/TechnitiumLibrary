@@ -161,6 +161,45 @@ namespace TechnitiumLibrary.Net.Dns
             return null;
         }
 
+        private DnsResourceRecord CreateNegativeCacheRecord(DnsQuestionRecord question, DnsDatagram response, DnsResourceRecord soa)
+        {
+            uint ttl = Math.Min(((DnsSOARecordData)soa.RDATA).Minimum, soa.OriginalTtlValue);
+            bool authenticated = soa.DnssecStatus == DnssecStatus.Secure;
+
+            if (authenticated)
+            {
+                ttl = Math.Min(ttl, soa.TTL);
+                foreach (DnsResourceRecord proof in response.Authority)
+                {
+                    if ((proof.DnssecStatus == DnssecStatus.Secure) && (proof.Class == soa.Class) &&
+                        ((proof.Type == DnsResourceRecordType.NSEC) || (proof.Type == DnsResourceRecordType.NSEC3)))
+                    {
+                        ttl = Math.Min(ttl, Math.Min(proof.OriginalTtlValue, proof.TTL));
+                    }
+                }
+            }
+
+            DnsResourceRecord record = new DnsResourceRecord(question.Name, question.Type, question.Class, ttl,
+                new DnsSpecialCacheRecordData(DnsSpecialCacheRecordType.NegativeCache, response));
+            record.SetExpiry(authenticated ? 0u : _minimumRecordTtl, _maximumRecordTtl, _serveStaleTtl, _serveStaleAnswerTtl);
+
+            // Preserve absolute deadlines even if the remaining TTL was rounded.
+            if (authenticated)
+            {
+                record.LimitExpiry(soa);
+                foreach (DnsResourceRecord proof in response.Authority)
+                {
+                    if ((proof.DnssecStatus == DnssecStatus.Secure) && (proof.Class == soa.Class) &&
+                        ((proof.Type == DnsResourceRecordType.NSEC) || (proof.Type == DnsResourceRecordType.NSEC3)))
+                    {
+                        record.LimitExpiry(proof);
+                    }
+                }
+            }
+
+            return record;
+        }
+
         private void InternalCacheRecords(IReadOnlyList<DnsResourceRecord> resourceRecords, NetworkAddress? eDnsClientSubnet, DnsDatagramMetadata? responseMetadata)
         {
             foreach (DnsResourceRecord resourceRecord in resourceRecords)
@@ -919,8 +958,7 @@ namespace TechnitiumLibrary.Net.Dns
                             //empty response with authority
                             foreach (DnsQuestionRecord question in response.Question)
                             {
-                                DnsResourceRecord record = new DnsResourceRecord(question.Name, question.Type, question.Class, Math.Min((firstAuthority.RDATA as DnsSOARecordData)!.Minimum, firstAuthority.OriginalTtlValue), new DnsSpecialCacheRecordData(DnsSpecialCacheRecordType.NegativeCache, response));
-                                record.SetExpiry(_minimumRecordTtl, _maximumRecordTtl, _serveStaleTtl, _serveStaleAnswerTtl);
+                                DnsResourceRecord record = CreateNegativeCacheRecord(question, response, firstAuthority);
 
                                 InternalCacheRecords(new DnsResourceRecord[] { record }, eDnsClientSubnet, response.Metadata);
                             }
@@ -942,8 +980,7 @@ namespace TechnitiumLibrary.Net.Dns
                                         DnsDatagram cnameResponse = response.CloneInternal(question: [cnameQuestion]);
                                         cnameResponse = DnsClient.SanitizeResponseAnswerForQName(cnameResponse); //sanitize to keep only the cname question chain
 
-                                        DnsResourceRecord record = new DnsResourceRecord(cnameQuestion.Name, cnameQuestion.Type, cnameQuestion.Class, Math.Min((firstAuthority.RDATA as DnsSOARecordData)!.Minimum, firstAuthority.OriginalTtlValue), new DnsSpecialCacheRecordData(DnsSpecialCacheRecordType.NegativeCache, cnameResponse));
-                                        record.SetExpiry(_minimumRecordTtl, _maximumRecordTtl, _serveStaleTtl, _serveStaleAnswerTtl);
+                                        DnsResourceRecord record = CreateNegativeCacheRecord(cnameQuestion, cnameResponse, firstAuthority);
 
                                         InternalCacheRecords([record], eDnsClientSubnet, response.Metadata);
                                     }
