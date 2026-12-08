@@ -379,6 +379,11 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
 
         public bool IsSignatureValid(IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, out EDnsExtendedDnsErrorCode extendedDnsErrorCode, DnsClient.ResolverContext? context = null)
         {
+            return IsSignatureValidAt(records, dnsKeyRecords, DateTimeOffset.UtcNow, out extendedDnsErrorCode, context);
+        }
+
+        internal bool IsSignatureValidAt(IReadOnlyList<DnsResourceRecord> records, IReadOnlyList<DnsResourceRecord> dnsKeyRecords, DateTimeOffset utcNow, out EDnsExtendedDnsErrorCode extendedDnsErrorCode, DnsClient.ResolverContext? context = null)
+        {
             //inception must be less than expiration
             if (DnsSOARecordData.IsZoneUpdateAvailable(_signatureExpiration, _signatureInception))
             {
@@ -387,7 +392,8 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
                 return false;
             }
 
-            uint utc = Convert.ToUInt32((DateTime.UtcNow - DateTime.UnixEpoch).TotalSeconds % uint.MaxValue);
+            // RFC 4034: DNSSEC timestamps are unsigned 32-bit Unix seconds.
+            uint utc = unchecked((uint)utcNow.ToUnixTimeSeconds());
 
             //The validator's notion of the current time MUST be less than or equal to the time listed in the RRSIG RR's Expiration field.
             if (DnsSOARecordData.IsZoneUpdateAvailable(_signatureExpiration, utc)) //using Serial number arithmetic
