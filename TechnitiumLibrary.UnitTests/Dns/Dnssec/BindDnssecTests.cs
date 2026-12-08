@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -25,12 +26,12 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
                 (DnssecDigestType)byte.Parse(fields[i + 3]), Convert.FromHexString(string.Concat(fields.Skip(i + 4))));
         }
 
-        private static async Task<DnsDatagram> Resolve(string name, DnsResourceRecordType type, DnsCache? cache = null)
+        private static async Task<DnsDatagram> Resolve(string name, DnsResourceRecordType type, DnsCache? cache = null, List<DnsDatagram>? rawResponses = null)
         {
             using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(30));
             return await DnsClient.RecursiveResolveAsync(new DnsQuestionRecord(name, type, DnsClass.IN),
                 cache ?? new DnsCache(), udpPayloadSize: 1232, dnssecValidation: true, retries: 1,
-                timeout: 2000, concurrency: 1, cancellationToken: timeout.Token);
+                timeout: 2000, concurrency: 1, rawResponses: rawResponses, cancellationToken: timeout.Token);
         }
 
         private static bool HasSecureSignature(DnsDatagram response, string name, DnsResourceRecordType type)
@@ -85,6 +86,40 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
                     Assert.IsFalse(denial.Answer.Any(r => r.Type == DnsResourceRecordType.A));
                     var proofs = denial.Authority.Where(r => r.Type == proofType).ToArray();
                     Assert.IsTrue(proofs.Length > 0 && proofs.All(r => r.DnssecStatus == DnssecStatus.Secure && HasSecureSignature(denial, r.Name, proofType)));
+                }
+            }
+
+            // Independently signed parent-side DS responses. This establishes
+            // direct recursive DS query behaviour, not the nested resolver stack
+            // classification of contradictory or malformed referrals.
+            foreach (var scenario in new[]
+            {
+                (Name: "nsec.test", Code: DnsResponseCode.NoError, HasDs: true),
+                (Name: "unsigned.test", Code: DnsResponseCode.NoError, HasDs: false),
+                (Name: "ns.test", Code: DnsResponseCode.NoError, HasDs: false),
+                (Name: "missing.test", Code: DnsResponseCode.NxDomain, HasDs: false)
+            })
+            {
+                DnsCache dsCache = new();
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    List<DnsDatagram> raw = new();
+                    DnsDatagram dsResponse = await Resolve(scenario.Name, DnsResourceRecordType.DS, dsCache, raw);
+                    Assert.AreEqual(scenario.Code, dsResponse.RCODE, scenario.Name);
+                    var ds = dsResponse.Answer.Where(r => r.Type == DnsResourceRecordType.DS).ToArray();
+                    Assert.AreEqual(scenario.HasDs, ds.Length > 0, scenario.Name);
+                    if (scenario.HasDs)
+                    {
+                        Assert.IsTrue(ds.All(r => r.DnssecStatus == DnssecStatus.Secure));
+                        Assert.IsTrue(HasSecureSignature(dsResponse, scenario.Name, DnsResourceRecordType.DS));
+                    }
+                    else
+                    {
+                        var proofs = dsResponse.Authority.Where(r => r.Type == DnsResourceRecordType.NSEC).ToArray();
+                        Assert.IsTrue(proofs.Length > 0 && proofs.All(r => r.DnssecStatus == DnssecStatus.Secure
+                            && HasSecureSignature(dsResponse, r.Name, DnsResourceRecordType.NSEC)), scenario.Name);
+                    }
+                    Console.WriteLine($"DS direct recursive {scenario.Name}: attempt={attempt}, rcode={dsResponse.RCODE}, rawResponses={raw.Count}");
                 }
             }
 
