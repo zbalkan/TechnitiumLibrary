@@ -145,36 +145,87 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
         }
 
 
-        // Use the ordinary UDP connection and resolver paths, not FixtureClient.
-        // The socket has an ephemeral loopback port and no external dependency.
+        // Exercise the ordinary network connections and resolver, not FixtureClient.
         [TestMethod]
         [DataRow("matching")]
         [DataRow("unrelated-owner")]
         [DataRow("mixed-in-first")]
         [DataRow("mixed-ch-first")]
-        public async Task WireResponseClassIsolation(string scenario)
+        public Task WireResponseClassIsolation(string scenario) =>
+            WireClassIsolation(scenario, tcp: false, denial: false);
+
+        [TestMethod]
+        [DataRow("matching")]
+        [DataRow("unrelated-owner")]
+        [DataRow("mixed-in-first")]
+        [DataRow("mixed-ch-first")]
+        public Task WireTcpResponseClassIsolation(string scenario) =>
+            WireClassIsolation(scenario, tcp: true, denial: false);
+
+        [TestMethod]
+        [DataRow("matching", false)]
+        [DataRow("mixed-in-first", false)]
+        [DataRow("mixed-ch-first", false)]
+        [DataRow("mixed-nsec", false)]
+        [DataRow("matching", true)]
+        [DataRow("mixed-in-first", true)]
+        [DataRow("mixed-ch-first", true)]
+        [DataRow("mixed-nsec", true)]
+        public Task WireAuthorityClassIsolation(string scenario, bool tcp) =>
+            WireClassIsolation(scenario, tcp, denial: true);
+
+        private static async Task WireClassIsolation(string scenario, bool tcp, bool denial)
         {
             const string host = "www." + Zone;
             uint now = checked((uint)DateTimeOffset.UtcNow.ToUnixTimeSeconds());
             DnsResourceRecord key = Key();
-            DnsResourceRecord[] rrset =
-            [
-                new(host, DnsResourceRecordType.A, DnsClass.IN, Ttl,
-                    new DnsARecordData(IPAddress.Parse("192.0.2.1")))
-            ];
-            DnsResourceRecord foreign = new(scenario == "unrelated-owner" ? "unrelated." + Zone : host,
-                DnsResourceRecordType.A, DnsClass.CH, Ttl, new DnsARecordData(IPAddress.Parse("192.0.2.2")));
-            DnsResourceRecord signature = Sign(rrset, key, now);
-            DnsResourceRecord[] answer = scenario switch
-            {
-                "matching" => [.. rrset, signature],
-                "mixed-ch-first" => [foreign, .. rrset, signature],
-                _ => [.. rrset, foreign, signature]
-            };
+            DnsResourceRecord[] answer = [];
+            DnsResourceRecord[] authority = [];
 
-            using UdpClient server = new(new IPEndPoint(IPAddress.Loopback, 0));
+            if (!denial)
+            {
+                DnsResourceRecord[] rrset =
+                [
+                    new(host, DnsResourceRecordType.A, DnsClass.IN, Ttl,
+                        new DnsARecordData(IPAddress.Parse("192.0.2.1")))
+                ];
+                DnsResourceRecord foreign = new(scenario == "unrelated-owner" ? "unrelated." + Zone : host,
+                    DnsResourceRecordType.A, DnsClass.CH, Ttl, new DnsARecordData(IPAddress.Parse("192.0.2.2")));
+                DnsResourceRecord signature = Sign(rrset, key, now);
+                answer = scenario switch
+                {
+                    "matching" => [.. rrset, signature],
+                    "mixed-ch-first" => [foreign, .. rrset, signature],
+                    _ => [.. rrset, foreign, signature]
+                };
+            }
+            else
+            {
+                DnsResourceRecord soa = new(Zone, DnsResourceRecordType.SOA, DnsClass.IN, Ttl,
+                    new DnsSOARecordData("ns." + Zone, "hostmaster." + Zone, 1, 3600, 600, 86400, 600));
+                DnsResourceRecord proof = new(host, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl,
+                    new DnsNSECRecordData("zzz." + Zone, [DnsResourceRecordType.TXT, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]));
+                DnsResourceRecord foreignSoa = new(Zone, DnsResourceRecordType.SOA, DnsClass.CH, Ttl,
+                    new DnsSOARecordData("ns." + Zone, "hostmaster." + Zone, 2, 3600, 600, 86400, 600));
+                DnsResourceRecord foreignProof = new(host, DnsResourceRecordType.NSEC, DnsClass.CH, Ttl,
+                    new DnsNSECRecordData("zzz." + Zone, [DnsResourceRecordType.TXT, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]));
+                DnsResourceRecord soaSig = Sign([soa], key, now);
+                DnsResourceRecord proofSig = Sign([proof], key, now);
+                authority = scenario switch
+                {
+                    "matching" => [soa, soaSig, proof, proofSig],
+                    "mixed-ch-first" => [foreignSoa, soa, soaSig, proof, proofSig],
+                    "mixed-nsec" => [soa, soaSig, proof, foreignProof, proofSig],
+                    _ => [soa, foreignSoa, soaSig, proof, proofSig]
+                };
+            }
+
+            using UdpClient? udp = tcp ? null : new(new IPEndPoint(IPAddress.Loopback, 0));
+            using TcpListener? listener = tcp ? new(IPAddress.Loopback, 0) : null;
+            listener?.Start();
+            EndPoint endpoint = tcp ? listener!.LocalEndpoint : udp!.Client.LocalEndPoint!;
             using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
-            DnsClient client = new(new NameServerAddress(server.Client.LocalEndPoint!))
+            DnsClient client = new(new NameServerAddress(endpoint, tcp ? DnsTransportProtocol.Tcp : DnsTransportProtocol.Udp))
             {
                 DnssecValidation = true,
                 RandomizeName = false,
@@ -185,36 +236,64 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
             client.AddTrustAnchor(Zone, ((DnsDNSKEYRecordData)key.RDATA).CreateDS(Zone, DnssecDigestType.SHA256));
 
             List<DnsResourceRecordType> queries = new();
-            async Task Serve()
+            DnsDatagram ReplyTo(DnsDatagram request)
+            {
+                if (request.ParsingException is not null)
+                    throw new InvalidDataException("Invalid fixture request.", request.ParsingException);
+                DnsQuestionRecord question = request.Question.Single();
+                Assert.AreEqual(DnsClass.IN, question.Class);
+                queries.Add(question.Type);
+                DnsResourceRecord[] records = question.Type switch
+                {
+                    DnsResourceRecordType.A when question.Name.Equals(host, StringComparison.OrdinalIgnoreCase) => answer,
+                    DnsResourceRecordType.DNSKEY when question.Name.Equals(Zone, StringComparison.OrdinalIgnoreCase) =>
+                        [key, Sign([key], key, now)],
+                    _ => throw new InvalidOperationException("Unexpected fixture request: " + question)
+                };
+                return new(request.Identifier, true, DnsOpcode.StandardQuery,
+                    true, false, request.RecursionDesired, true, false, request.CheckingDisabled,
+                    DnsResponseCode.NoError, request.Question, records,
+                    question.Type == DnsResourceRecordType.A ? authority : null,
+                    udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            }
+
+            async Task ServeUdp()
             {
                 while (!timeout.IsCancellationRequested)
                 {
-                    UdpReceiveResult packet = await server.ReceiveAsync(timeout.Token);
+                    UdpReceiveResult packet = await udp!.ReceiveAsync(timeout.Token);
                     using MemoryStream input = new(packet.Buffer);
-                    DnsDatagram request = DnsDatagram.ReadFrom(input);
-                    if (request.ParsingException is not null)
-                        throw new InvalidDataException("Invalid fixture request.", request.ParsingException);
-                    DnsQuestionRecord question = request.Question.Single();
-                    Assert.AreEqual(DnsClass.IN, question.Class);
-                    queries.Add(question.Type);
-                    DnsResourceRecord[] records = question.Type switch
-                    {
-                        DnsResourceRecordType.A when question.Name.Equals(host, StringComparison.OrdinalIgnoreCase) => answer,
-                        DnsResourceRecordType.DNSKEY when question.Name.Equals(Zone, StringComparison.OrdinalIgnoreCase) =>
-                            [key, Sign([key], key, now)],
-                        _ => throw new InvalidOperationException("Unexpected fixture request: " + question)
-                    };
-                    DnsDatagram reply = new(request.Identifier, true, DnsOpcode.StandardQuery,
-                        true, false, request.RecursionDesired, true, false, request.CheckingDisabled,
-                        DnsResponseCode.NoError, request.Question, records,
-                        udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+                    DnsDatagram reply = ReplyTo(DnsDatagram.ReadFrom(input));
                     using MemoryStream output = new();
                     reply.WriteTo(output);
-                    await server.SendAsync(output.ToArray(), packet.RemoteEndPoint, timeout.Token);
+                    await udp.SendAsync(output.ToArray(), packet.RemoteEndPoint, timeout.Token);
                 }
             }
 
-            Task serving = Serve();
+            async Task ServeTcp()
+            {
+                while (!timeout.IsCancellationRequested)
+                {
+                    using TcpClient peer = await listener!.AcceptTcpClientAsync(timeout.Token);
+                    using NetworkStream stream = peer.GetStream();
+                    while (!timeout.IsCancellationRequested)
+                    {
+                        DnsDatagram request;
+                        try
+                        {
+                            request = await DnsDatagram.ReadFromTcpAsync(stream, cancellationToken: timeout.Token);
+                        }
+                        catch (EndOfStreamException)
+                        {
+                            break;
+                        }
+
+                        await ReplyTo(request).WriteToTcpAsync(stream, cancellationToken: timeout.Token);
+                    }
+                }
+            }
+
+            Task serving = tcp ? ServeTcp() : ServeUdp();
             DnsDatagram response;
             try
             {
@@ -233,12 +312,23 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
             }
 
             Assert.AreEqual(DnsResponseCode.NoError, response.RCODE);
-            DnsResourceRecord actual = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
-            Assert.AreEqual(host, actual.Name);
-            Assert.AreEqual(DnsClass.IN, actual.Class);
-            Assert.AreEqual(DnssecStatus.Secure, actual.DnssecStatus);
-            Assert.AreEqual(IPAddress.Parse("192.0.2.1"), ((DnsARecordData)actual.RDATA).Address);
-            Assert.IsTrue(response.Answer.All(r => r.Class == DnsClass.IN));
+            if (denial)
+            {
+                Assert.AreEqual(0, response.Answer.Count);
+                Assert.AreEqual(1, response.Authority.Count(r => r.Type == DnsResourceRecordType.SOA));
+                Assert.AreEqual(1, response.Authority.Count(r => r.Type == DnsResourceRecordType.NSEC));
+                Assert.AreEqual(2, response.Authority.Count(r => r.Type == DnsResourceRecordType.RRSIG));
+                Assert.IsTrue(response.Authority.All(r => r.Class == DnsClass.IN && r.DnssecStatus == DnssecStatus.Secure));
+            }
+            else
+            {
+                DnsResourceRecord actual = response.Answer.Single(r => r.Type == DnsResourceRecordType.A);
+                Assert.AreEqual(host, actual.Name);
+                Assert.AreEqual(DnsClass.IN, actual.Class);
+                Assert.AreEqual(DnssecStatus.Secure, actual.DnssecStatus);
+                Assert.AreEqual(IPAddress.Parse("192.0.2.1"), ((DnsARecordData)actual.RDATA).Address);
+                Assert.IsTrue(response.Answer.All(r => r.Class == DnsClass.IN));
+            }
             Assert.IsTrue(queries.Contains(DnsResourceRecordType.A) && queries.Contains(DnsResourceRecordType.DNSKEY));
         }
 
