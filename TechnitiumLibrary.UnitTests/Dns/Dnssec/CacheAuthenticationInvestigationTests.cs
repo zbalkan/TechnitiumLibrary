@@ -142,6 +142,101 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
             Assert.IsTrue(second.Queries.Count > before, "New trust context must obtain applicable evidence.");
         }
 
+        // Isolate AD reconstruction from signature verification by supplying
+        // per-record authentication results directly at the cache boundary.
+        [TestMethod]
+        [DataRow(DnssecStatus.Secure, DnssecStatus.Secure, true)]
+        [DataRow(DnssecStatus.Secure, DnssecStatus.Insecure, false)]
+        [DataRow(DnssecStatus.Insecure, DnssecStatus.Secure, false)]
+        [DataRow(DnssecStatus.Insecure, DnssecStatus.Insecure, false)]
+        public async Task CachedCnameAdAggregatesAnswer(DnssecStatus aliasStatus, DnssecStatus targetStatus, bool expectedAd)
+        {
+            DnsResourceRecord alias = new(AnchorFixture.Host, DnsResourceRecordType.CNAME, DnsClass.IN, 600,
+                new DnsCNAMERecordData(AnchorFixture.SecondHost));
+            DnsResourceRecord target = AnchorFixture.Address(AnchorFixture.SecondHost, "192.0.2.1");
+            AnchorFixture.Reply(AnchorFixture.Host, DnsResourceRecordType.A, [alias]).SetDnssecStatusForAllRecords(aliasStatus);
+            AnchorFixture.Reply(AnchorFixture.SecondHost, DnsResourceRecordType.A, [target]).SetDnssecStatusForAllRecords(targetStatus);
+
+            DnsCache cache = new();
+            cache.CacheResponse(AnchorFixture.Reply(AnchorFixture.Host, DnsResourceRecordType.A, [alias, target]));
+            DnsDatagram request = new(1, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+                DnsResponseCode.NoError, [new DnsQuestionRecord(AnchorFixture.Host, DnsResourceRecordType.A, DnsClass.IN)],
+                udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram? response = await cache.QueryAsync(request);
+            Assert.IsNotNull(response);
+            Assert.AreEqual(DnsResponseCode.NoError, response.RCODE);
+            Assert.AreEqual(2, response.Answer.Count);
+            Assert.AreEqual(aliasStatus, response.Answer.Single(r => r.Type == DnsResourceRecordType.CNAME).DnssecStatus);
+            Assert.AreEqual(targetStatus, response.Answer.Single(r => r.Type == DnsResourceRecordType.A).DnssecStatus);
+            Assert.AreEqual(expectedAd, response.AuthenticData);
+        }
+
+        // Test a class mismatch without introducing foreign-class data into
+        // the same RRset. Either a miss or an explicit refusal is acceptable.
+        [TestMethod]
+        [DataRow(DnsClass.IN, DnsClass.IN)]
+        [DataRow(DnsClass.IN, DnsClass.CH)]
+        [DataRow(DnsClass.CH, DnsClass.IN)]
+        [DataRow(DnsClass.CH, DnsClass.CH)]
+        public async Task CacheLookupClassAssociation(DnsClass storedClass, DnsClass requestedClass)
+        {
+            DnsResourceRecord record = new(AnchorFixture.Host, DnsResourceRecordType.A, storedClass, 600,
+                new DnsARecordData(IPAddress.Parse("192.0.2.1")));
+            DnsDatagram reply = new(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false,
+                DnsResponseCode.NoError, [new DnsQuestionRecord(AnchorFixture.Host, DnsResourceRecordType.A, storedClass)], [record]);
+            reply.SetDnssecStatusForAllRecords(DnssecStatus.Insecure);
+            DnsCache cache = new();
+            cache.CacheResponse(reply);
+            DnsDatagram request = new(1, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
+                DnsResponseCode.NoError, [new DnsQuestionRecord(AnchorFixture.Host, DnsResourceRecordType.A, requestedClass)],
+                udpPayloadSize: 1232, ednsFlags: EDnsHeaderFlags.DNSSEC_OK);
+            DnsDatagram? response = await cache.QueryAsync(request);
+            if (storedClass == requestedClass)
+            {
+                Assert.IsNotNull(response);
+                Assert.AreEqual(DnsResponseCode.NoError, response.RCODE);
+                Assert.AreEqual(storedClass, response.Answer.Single(r => r.Type == DnsResourceRecordType.A).Class);
+            }
+            else
+            {
+                Assert.IsTrue(response is null || !response.Answer.Any(r => r.Type == DnsResourceRecordType.A),
+                    "A cache entry from another DNS class must not satisfy this question.");
+            }
+        }
+
+        // A cold-cache control distinguishes trust-context reuse from normal
+        // TTL-based retention after an authoritative record change.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task ChangedAnchorRejectsInapplicableOldEvidence(bool warm)
+        {
+            DnsCache cache = new();
+            if (warm)
+            {
+                FixtureClient first = AnchorFixture.Client(() => "a", () => "192.0.2.1");
+                first.Cache = cache;
+                first.AddTrustAnchor(AnchorFixture.Zone, AnchorFixture.Ds("a"));
+                AnchorFixture.SecureAddress(await first.ResolveAsync(AnchorFixture.Host, DnsResourceRecordType.A),
+                    AnchorFixture.Host, "192.0.2.1");
+            }
+
+            FixtureClient second = AnchorFixture.Client(() => "a", () => "192.0.2.1");
+            second.Cache = cache;
+            second.AddTrustAnchor(AnchorFixture.Zone, AnchorFixture.Ds("b"));
+            try
+            {
+                DnsDatagram response = await second.ResolveAsync(AnchorFixture.Host, DnsResourceRecordType.A);
+                Assert.IsFalse(response.Answer.Any(r => r.Type == DnsResourceRecordType.A && r.DnssecStatus == DnssecStatus.Secure),
+                    "Old evidence is not applicable under the replacement anchor.");
+                Assert.IsFalse(response.AuthenticData);
+            }
+            catch (DnsClientResponseDnssecValidationException)
+            {
+                Assert.IsTrue(second.Queries.Count > 0);
+            }
+        }
+
         // Cache contract test, not a cryptographic qualification. Status is
         // supplied explicitly to isolate AD reconstruction from validation.
         [TestMethod]
