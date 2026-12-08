@@ -371,6 +371,35 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
             Assert.AreEqual(newer, DnsSOARecordData.IsZoneUpdateAvailable(current, next));
         }
 
+        // A controlled clock exercises the actual signature verifier without changing
+        // the operating-system clock. The internal seam is introduced with the fix.
+        [TestMethod]
+        [DataRow(4294967294L, 0, 4294967290u, 5u, true, EDnsExtendedDnsErrorCode.Other)]
+        [DataRow(4294967295L, 0, 4294967295u, 5u, true, EDnsExtendedDnsErrorCode.Other)]
+        [DataRow(4294967296L, 0, 4294967295u, 5u, true, EDnsExtendedDnsErrorCode.Other)]
+        [DataRow(4294967297L, 0, 4294967295u, 0u, false, EDnsExtendedDnsErrorCode.SignatureExpired)]
+        [DataRow(4294967296L, 0, 1u, 5u, false, EDnsExtendedDnsErrorCode.SignatureNotYetValid)]
+        [DataRow(4294967295L, 0, 4294967290u, 4294967295u, true, EDnsExtendedDnsErrorCode.Other)]
+        [DataRow(4294967296L, 0, 4294967290u, 4294967295u, false, EDnsExtendedDnsErrorCode.SignatureExpired)]
+        [DataRow(4294967294L, 750, 4294967295u, 5u, false, EDnsExtendedDnsErrorCode.SignatureNotYetValid)]
+        [DataRow(4294967295L, 750, 4294967290u, 4294967295u, true, EDnsExtendedDnsErrorCode.Other)]
+        [DataRow(8589934592L, 0, 4294967295u, 0u, true, EDnsExtendedDnsErrorCode.Other)]
+        public void SignatureTimestampRollover(long seconds, int milliseconds, uint inception, uint expiration,
+            bool expectedValid, EDnsExtendedDnsErrorCode expectedError)
+        {
+            DateTimeOffset instant = DateTimeOffset.FromUnixTimeSeconds(seconds).AddMilliseconds(milliseconds);
+            uint now = unchecked((uint)seconds);
+            DnsResourceRecord[] records = Addresses(600);
+            var signature = (DnsRRSIGRecordData)Sign(records, 600, 600, expiration, now, inception: inception).RDATA;
+
+            MethodInfo method = typeof(DnsRRSIGRecordData).GetMethod("IsSignatureValidAt", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?? throw new MissingMethodException("Controlled-clock signature verifier requires the timestamp correction.");
+            object?[] arguments = [records, new DnsResourceRecord[] { Key() }, instant, EDnsExtendedDnsErrorCode.Other, null];
+            bool valid = (bool)method.Invoke(signature, arguments)!;
+            Assert.AreEqual(expectedValid, valid, "Signature validity at " + instant.ToString("O"));
+            Assert.AreEqual(expectedError, (EDnsExtendedDnsErrorCode)arguments[3]!);
+        }
+
         [TestMethod]
         public void NonAuthenticatedCacheMinimumRemainsUnchanged()
         {
