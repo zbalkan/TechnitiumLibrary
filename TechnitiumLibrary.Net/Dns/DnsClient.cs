@@ -3178,6 +3178,7 @@ namespace TechnitiumLibrary.Net.Dns
 
                     DnsClass rrsetClass = rrset.Value[0].Class;
                     bool foundValidSignature = false;
+                    uint authenticatedTtl = uint.MaxValue;
                     EDnsExtendedDnsErrorCode lastExtendedDnsErrorCode = EDnsExtendedDnsErrorCode.RRSIGsMissing;
 
                     //find RRSIG for current RRSET
@@ -3227,8 +3228,23 @@ namespace TechnitiumLibrary.Net.Dns
                             //validate records
                             if (rrsig.IsSignatureValid(rrset.Value, dnsKeyRecords, out EDnsExtendedDnsErrorCode extendedDnsErrorCode, context))
                             {
-                                foundValidSignature = true;
+                                // RFC 4035 section 5.3.3: only successfully verified signatures
+                                // contribute to the authenticated lifetime.
+                                if (!foundValidSignature)
+                                {
+                                    foreach (DnsResourceRecord record in rrset.Value)
+                                        authenticatedTtl = Math.Min(authenticatedTtl, record.TTL);
+                                }
 
+                                // Round the current time up conservatively; the expiration
+                                // timestamp is a 32-bit serial number.
+                                uint utc = unchecked((uint)(DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 1));
+                                uint remainingValidity = (uint)Math.Max(0, unchecked((int)(rrsig.SignatureExpiration - utc)));
+                                uint signatureTtl = Math.Min(Math.Min(rrsigRecord.TTL, rrsig.OriginalTtl), remainingValidity);
+                                authenticatedTtl = Math.Min(authenticatedTtl, signatureTtl);
+                                rrsigRecord.LimitTtl(authenticatedTtl);
+
+                                foundValidSignature = true;
                                 rrsigRecord.SetDnssecStatus(DnssecStatus.Secure);
                             }
                             else
@@ -3265,7 +3281,10 @@ namespace TechnitiumLibrary.Net.Dns
                     if (foundValidSignature)
                     {
                         foreach (DnsResourceRecord record in rrset.Value)
+                        {
+                            record.LimitTtl(authenticatedTtl);
                             record.SetDnssecStatus(DnssecStatus.Secure);
+                        }
                     }
                     else if (isAuthoritySection && (rrsetType == DnsResourceRecordType.NS) && (lastExtendedDnsErrorCode == EDnsExtendedDnsErrorCode.RRSIGsMissing))
                     {
