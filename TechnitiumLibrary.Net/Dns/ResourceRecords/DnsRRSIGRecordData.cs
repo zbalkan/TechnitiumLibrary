@@ -421,8 +421,11 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
                     continue;
 
                 //The RRSIG RR's Signer's Name, Algorithm, and Key Tag fields MUST match the owner name, algorithm, and key tag for some DNSKEY RR in the zone's apex DNSKEY RRset.
-                if (!dnsKeyRecord.Name.Equals(_signersName, StringComparison.OrdinalIgnoreCase))
+                if ((dnsKeyRecord.Class != records[0].Class) ||
+                    !dnsKeyRecord.Name.Equals(_signersName, StringComparison.OrdinalIgnoreCase))
+                {
                     continue;
+                }
 
                 DnsDNSKEYRecordData dnsKey = (dnsKeyRecord.RDATA as DnsDNSKEYRecordData)!;
 
