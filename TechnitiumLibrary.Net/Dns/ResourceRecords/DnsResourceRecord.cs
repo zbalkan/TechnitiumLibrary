@@ -443,6 +443,18 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
                 _dnssecStatus = dnssecStatus;
         }
 
+        internal void LimitTtl(uint maximumTtl)
+        {
+            _ttl = Math.Min(_ttl, maximumTtl);
+
+            if (_setExpiry)
+            {
+                DateTime expires = DateTime.UtcNow.AddSeconds(_ttl);
+                if (expires < _ttlExpires)
+                    _ttlExpires = expires;
+            }
+        }
+
         internal void FixNameForNSEC(string wildcardName)
         {
             if (_type != DnsResourceRecordType.NSEC)
@@ -495,7 +507,8 @@ namespace TechnitiumLibrary.Net.Dns.ResourceRecords
 
         public void SetExpiry(uint minimumTtl, uint maximumTtl, uint serveStaleTtl, uint serveStaleAnswerTtl)
         {
-            if (_ttl < minimumTtl)
+            // A cache minimum must not increase an authenticated TTL.
+            if ((_dnssecStatus != DnssecStatus.Secure) && (_ttl < minimumTtl))
                 _ttl = minimumTtl; //to help keep record in cache for a minimum time
             else if (_ttl > maximumTtl)
                 _ttl = maximumTtl; //to help remove record from cache early
