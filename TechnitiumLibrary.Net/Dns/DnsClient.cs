@@ -1179,6 +1179,7 @@ namespace TechnitiumLibrary.Net.Dns
                                 rawResponses?.Add(response);
 
                                 //sanitize response
+                                response = SanitizeResponseAuthorityForQClass(response);
                                 response = SanitizeResponseAnswerForZoneCut(response, currentZoneCut); //sanitize answer section for zone cut before qname check since zone cut process can leave stray CNAME which can cause cname loop issue
                                 response = SanitizeResponseAnswerForQName(response); //sanitize answer section for qname only after zone cut check
                                 response = SanitizeResponseAuthorityForZoneCut(response, currentZoneCut); //sanitize authority section
@@ -3554,6 +3555,7 @@ namespace TechnitiumLibrary.Net.Dns
                 }
 
                 //validate signature for DNSKEY response
+                dnsKeyResponse = SanitizeResponseAuthorityForQClass(dnsKeyResponse);
                 try
                 {
                     await DnssecValidateSignatureAsync(dnsKeyResponse, sepDnsKeyRecords, null, context);
@@ -3609,6 +3611,7 @@ namespace TechnitiumLibrary.Net.Dns
                 _ = await dnsClient.InternalResolveAsync(dsRequest, async delegate (DnsDatagram dsResponse, CancellationToken cancellationToken1)
                 {
                     //validate signature for DS response
+                    dsResponse = SanitizeResponseAuthorityForQClass(dsResponse);
                     await DnssecValidateSignatureAsync(dsResponse, currentDnsKeyRecords, null, context);
 
                     Tuple<bool, IReadOnlyList<DnsResourceRecord>?> tupleDsRecords = await TryGetDSFromResponseAsync(dsResponse, ownerName, context);
@@ -4101,6 +4104,31 @@ namespace TechnitiumLibrary.Net.Dns
             }
 
             return response.CloneInternal(answer: newAnswers);
+        }
+
+        private static DnsDatagram SanitizeResponseAuthorityForQClass(DnsDatagram response)
+        {
+            if ((response.Question.Count != 1) || (response.Question[0].Class == DnsClass.ANY))
+                return response;
+
+            DnsClass questionClass = response.Question[0].Class;
+            foreach (DnsResourceRecord record in response.Authority)
+            {
+                if (record.Class == questionClass)
+                    continue;
+
+                // Exclude foreign-class records before RRset grouping and validation.
+                List<DnsResourceRecord> authority = new List<DnsResourceRecord>(response.Authority.Count);
+                foreach (DnsResourceRecord candidate in response.Authority)
+                {
+                    if (candidate.Class == questionClass)
+                        authority.Add(candidate);
+                }
+
+                return response.CloneInternal(authority: authority);
+            }
+
+            return response;
         }
 
         private static DnsDatagram SanitizeResponseAuthorityForZoneCut(DnsDatagram response, string zoneCut)
@@ -5165,6 +5193,8 @@ namespace TechnitiumLibrary.Net.Dns
                 {
                     return await InternalResolveAsync(request, async delegate (DnsDatagram response, CancellationToken cancellationToken1)
                     {
+                        response = SanitizeResponseAuthorityForQClass(response);
+
                         if (_conditionalForwardingZoneCut is not null)
                         {
                             response = SanitizeResponseAnswerForZoneCut(response, _conditionalForwardingZoneCut); //keep answers that match qname and within given zone cut; sanitize answer section for zone cut before qname check since zone cut process can leave stray CNAME which can cause cname loop issue
