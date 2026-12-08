@@ -5699,7 +5699,7 @@ namespace TechnitiumLibrary.Net.Dns
                     //Use the checking-enabled cache view to preserve cached validation failures.
                     DnsDatagram checkedRequest = new DnsDatagram(0, false, DnsOpcode.StandardQuery, false, false, true, false, false, false,
                         DnsResponseCode.NoError, [q], null, null, null, _udpPayloadSize, EDnsHeaderFlags.DNSSEC_OK,
-                        _advancedForwardingClientSubnet ? null : EDnsClientSubnetOptionData.GetEDnsClientSubnetOption(_eDnsClientSubnet));
+                        options);
                     if (_advancedForwardingClientSubnet)
                         checkedRequest.SetShadowEDnsClientSubnetOption(_eDnsClientSubnet, true);
 
