@@ -1,0 +1,61 @@
+name: Unit testing
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [develop, 'feat/unit-test/develop', 'test/dnssec-*', 'validation/dnssec-*']
+  pull_request:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - name: SDK information
+        run: dotnet --info
+      - name: Restore
+        run: dotnet restore TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj
+      - name: Build
+        run: dotnet build TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-restore
+      - name: Test
+        run: dotnet test TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-build --filter 'TestCategory!=BindIntegration' -- RunConfiguration.TreatNoTestsAsError=true
+
+  bind-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      BIND_IMAGE: internetsystemsconsortium/bind9@sha256:0fb42b0e9fd017d396d77ad5a9302dcf1087601a4792681906e8e0897df127b2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build integration tests
+        run: dotnet build TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj -c Release
+      - name: Pull pinned BIND image
+        run: docker pull "$BIND_IMAGE"
+      - name: Independent isolated BIND qualification
+        run: bash TechnitiumLibrary.UnitTests/Dns/Dnssec/bind/run.sh "$RUNNER_TEMP/bind-evidence" "$BIND_IMAGE"
+      - name: Retain public qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classical-bind-evidence
+          path: ${{ runner.temp }}/bind-evidence/
+          if-no-files-found: warn
