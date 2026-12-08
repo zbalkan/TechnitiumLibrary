@@ -3473,8 +3473,12 @@ namespace TechnitiumLibrary.Net.Dns
 
                 foreach (DnsResourceRecord dnsKeyRecord in dnsKeyResponse.Answer)
                 {
-                    if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)
+                    if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) ||
+                        (dnsKeyRecord.Class != dnsKeyQuestion.Class) ||
+                        !dnsKeyRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase))
+                    {
                         continue;
+                    }
 
                     DnsDNSKEYRecordData dnsKey = (dnsKeyRecord.RDATA as DnsDNSKEYRecordData)!;
 
@@ -3485,8 +3489,11 @@ namespace TechnitiumLibrary.Net.Dns
 
                     foreach (DnsResourceRecord dsRecord in lastDSRecords)
                     {
-                        if (!dsRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase))
+                        if ((dsRecord.Class != dnsKeyQuestion.Class) ||
+                            !dsRecord.Name.Equals(dnsKeyQuestion.Name, StringComparison.OrdinalIgnoreCase))
+                        {
                             continue;
+                        }
 
                         DnsDSRecordData ds = (dsRecord.RDATA as DnsDSRecordData)!;
 
