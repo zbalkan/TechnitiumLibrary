@@ -177,5 +177,44 @@ namespace TechnitiumLibrary.UnitTests.Dns.Dnssec
             Assert.IsTrue(apex.Answer.Any(r => r.RDATA is DnsRRSIGRecordData sig && sig.TypeCovered == DnsResourceRecordType.A
                 && sig.SignersName.Equals(Child, StringComparison.OrdinalIgnoreCase) && r.DnssecStatus == DnssecStatus.Secure));
         }
+
+        // Parent-side denial at an unsigned delegation and child-side NODATA
+        // at a signed apex have different authority, despite matching owners.
+        [TestMethod]
+        [DataRow(false)]
+        [DataRow(true)]
+        public async Task DenialAuthorityAtDelegation(bool childSide)
+        {
+            string signer = childSide ? Child : Parent;
+            DnsResourceRecordType queryType = childSide ? DnsResourceRecordType.AAAA : DnsResourceRecordType.DS;
+            DnsDatagram Denial()
+            {
+                DnsResourceRecord soa = new(signer, DnsResourceRecordType.SOA, DnsClass.IN, Ttl,
+                    new DnsSOARecordData("ns." + signer, "hostmaster." + signer, 1, 3600, 600, 86400, Ttl));
+                DnsResourceRecord nsec = new(Child, DnsResourceRecordType.NSEC, DnsClass.IN, Ttl,
+                    new DnsNSECRecordData(childSide ? "zzz." + Child : "zzz." + Parent,
+                        childSide
+                            ? [DnsResourceRecordType.SOA, DnsResourceRecordType.NS, DnsResourceRecordType.DNSKEY, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]
+                            : [DnsResourceRecordType.NS, DnsResourceRecordType.NSEC, DnsResourceRecordType.RRSIG]));
+                return new(0, true, DnsOpcode.StandardQuery, true, false, true, true, false, false,
+                    DnsResponseCode.NoError, [new DnsQuestionRecord(Child, queryType, DnsClass.IN)], [],
+                    [soa, Sign([soa], signer), nsec, Sign([nsec], signer)]);
+            }
+
+            FixtureClient client = new(new()
+            {
+                [(Parent, DnsResourceRecordType.DNSKEY)] = () => Reply(Parent, DnsResourceRecordType.DNSKEY, [Key(Parent)], Parent),
+                [(Child, DnsResourceRecordType.DNSKEY)] = () => Reply(Child, DnsResourceRecordType.DNSKEY, [Key(Child)], Child),
+                [(Child, queryType)] = Denial
+            });
+            client.Cache = new DnsCache();
+            client.AddTrustAnchor(signer, Ds(signer));
+            DnsDatagram response = await client.ResolveAsync(Child, queryType);
+            Assert.AreEqual(DnsResponseCode.NoError, response.RCODE);
+            Assert.AreEqual(0, response.Answer.Count);
+            Assert.AreEqual(DnssecStatus.Secure, response.Authority.Single(r => r.Type == DnsResourceRecordType.NSEC).DnssecStatus);
+            Assert.IsTrue(response.Authority.Any(r => r.RDATA is DnsRRSIGRecordData sig && sig.TypeCovered == DnsResourceRecordType.NSEC
+                && sig.SignersName == signer && r.DnssecStatus == DnssecStatus.Secure));
+        }
     }
 }

@@ -32,7 +32,7 @@ jobs:
       - name: Build
         run: dotnet build TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-restore
       - name: Test
-        run: dotnet test TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-build --filter 'TestCategory!=BindIntegration' -- RunConfiguration.TreatNoTestsAsError=true
+        run: dotnet test TechnitiumLibrary.UnitTests/TechnitiumLibrary.UnitTests.csproj --no-build --filter 'TestCategory!=BindIntegration' --logger 'console;verbosity=detailed' -- RunConfiguration.TreatNoTestsAsError=true
 
   bind-integration:
     runs-on: ubuntu-24.04
