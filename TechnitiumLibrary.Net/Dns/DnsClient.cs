@@ -4014,6 +4014,9 @@ namespace TechnitiumLibrary.Net.Dns
 
                     foreach (DnsResourceRecord answer in response.Answer)
                     {
+                        if ((question.Class != DnsClass.ANY) && (answer.Class != question.Class))
+                            continue;
+
                         if (qName.Equals(answer.Name, StringComparison.OrdinalIgnoreCase))
                         {
                             switch (answer.Type)
@@ -4047,7 +4050,7 @@ namespace TechnitiumLibrary.Net.Dns
                             //include RRSIG for DNAME
                             foreach (DnsResourceRecord rrsigRecord in response.Answer)
                             {
-                                if (rrsigRecord.RDATA is DnsRRSIGRecordData rrsig && (rrsig.TypeCovered == DnsResourceRecordType.DNAME) && rrsigRecord.Name.Equals(answer.Name, StringComparison.OrdinalIgnoreCase))
+                                if (rrsigRecord.RDATA is DnsRRSIGRecordData rrsig && (rrsigRecord.Class == answer.Class) && (rrsig.TypeCovered == DnsResourceRecordType.DNAME) && rrsigRecord.Name.Equals(answer.Name, StringComparison.OrdinalIgnoreCase))
                                 {
                                     //found RRSIG for DNAME
                                     newAnswers.Add(rrsigRecord);
