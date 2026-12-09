@@ -3503,7 +3503,14 @@ namespace TechnitiumLibrary.Net.Dns
 
         private static bool IsWithinZone(string? domain, string zone)
         {
-            return (domain is not null) && ((zone.Length == 0) || domain.Equals(zone, StringComparison.OrdinalIgnoreCase) || domain.EndsWith("." + zone, StringComparison.OrdinalIgnoreCase));
+            if (domain is null)
+                return false;
+
+            if (zone.Length == 0)
+                return true;
+
+            int offset = domain.Length - zone.Length;
+            return (offset >= 0) && ((offset == 0) || (domain[offset - 1] == '.')) && domain.EndsWith(zone, StringComparison.OrdinalIgnoreCase);
         }
 
         private static bool IsMldsaRequiredForName(string? domain, Dictionary<string, bool> mldsaRequirements)
