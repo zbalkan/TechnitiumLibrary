@@ -2870,21 +2870,24 @@ namespace TechnitiumLibrary.Net.Dns
             allDnsKeyRecords.AddRange(currentDnsKeyRecords);
 
             //Authenticate applicable configured ML-DSA anchors independently of RRSIG signer names.
-            Dictionary<string, IReadOnlyList<DnsResourceRecord>> anchorKeys = dnsClient.GetApplicableMldsaTrustAnchors(response);
-            foreach (string zone in new List<string>(anchorKeys.Keys))
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchorKeys = dnsClient.GetApplicableMldsaTrustAnchors(response);
+            if (anchorKeys is not null)
             {
-                IReadOnlyList<DnsResourceRecord> keys;
-                if (zone.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
+                foreach (string zone in new List<string>(anchorKeys.Keys))
                 {
-                    keys = currentDnsKeyRecords;
-                }
-                else
-                {
-                    keys = await GetDnsKeyForAsync(anchorKeys[zone], dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
-                    allDnsKeyRecords.AddRange(keys);
-                }
+                    IReadOnlyList<DnsResourceRecord> keys;
+                    if (zone.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        keys = currentDnsKeyRecords;
+                    }
+                    else
+                    {
+                        keys = await GetDnsKeyForAsync(anchorKeys[zone], dnsClient, cache, udpPayloadSize, mldsaRequirements, context, cancellationToken);
+                        allDnsKeyRecords.AddRange(keys);
+                    }
 
-                anchorKeys[zone] = keys;
+                    anchorKeys[zone] = keys;
+                }
             }
 
             //find signer's names for verification
@@ -2893,20 +2896,23 @@ namespace TechnitiumLibrary.Net.Dns
             //find DNSKEYs for all signers that are sub domain names for last DS record owner name
             foreach (string signersName in signersNames)
             {
-                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || anchorKeys.ContainsKey(signersName))
+                if (signersName.Equals(lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (anchorKeys is not null && anchorKeys.ContainsKey(signersName)))
                     continue; //already authenticated these DNSKEYs
 
                 IReadOnlyList<DnsResourceRecord>? dnsKeyRecords;
                 string? closestAnchor = null;
-                foreach (string zone in anchorKeys.Keys)
+                if (anchorKeys is not null)
                 {
-                    if (IsWithinZone(signersName, zone) && ((closestAnchor is null) || (zone.Length > closestAnchor.Length)))
-                        closestAnchor = zone;
+                    foreach (string zone in anchorKeys.Keys)
+                    {
+                        if (IsWithinZone(signersName, zone) && ((closestAnchor is null) || (zone.Length > closestAnchor.Length)))
+                            closestAnchor = zone;
+                    }
                 }
 
                 if (closestAnchor is not null)
                 {
-                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, anchorKeys[closestAnchor], dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
+                    dnsKeyRecords = await FindDnsKeyForAsync(signersName, @class, anchorKeys![closestAnchor], dnsClient, cache, udpPayloadSize, response, mldsaRequirements, context, cancellationToken);
                 }
                 else if (signersName.EndsWith("." + lastDSOwnerName, StringComparison.OrdinalIgnoreCase) || (lastDSOwnerName.Length == 0))
                 {
@@ -2918,7 +2924,7 @@ namespace TechnitiumLibrary.Net.Dns
                 {
                     //When a strict configured anchor selected the starting zone, retain other applicable anchors.
                     IReadOnlyList<DnsResourceRecord> signerAnchor = ROOT_TRUST_ANCHORS;
-                    if (anchorKeys.Count > 0)
+                    if (anchorKeys is not null)
                     {
                         string? domain = signersName;
                         while (domain is not null)
@@ -5581,11 +5587,12 @@ namespace TechnitiumLibrary.Net.Dns
             }
         }
 
-        private Dictionary<string, IReadOnlyList<DnsResourceRecord>> GetApplicableMldsaTrustAnchors(DnsDatagram response)
+        private Dictionary<string, IReadOnlyList<DnsResourceRecord>>? GetApplicableMldsaTrustAnchors(DnsDatagram response)
         {
-            Dictionary<string, IReadOnlyList<DnsResourceRecord>> anchors = new Dictionary<string, IReadOnlyList<DnsResourceRecord>>(StringComparer.OrdinalIgnoreCase);
-            if (_trustAnchors is null)
-                return anchors;
+            if (_trustAnchors is null || _trustAnchors.Count == 0)
+                return null;
+
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchors = null;
 
             void AddAnchor(string? domain, DnsClass @class)
             {
@@ -5601,7 +5608,10 @@ namespace TechnitiumLibrary.Net.Dns
                 }
 
                 if (closest is not null)
+                {
+                    anchors ??= new Dictionary<string, IReadOnlyList<DnsResourceRecord>>(StringComparer.OrdinalIgnoreCase);
                     anchors.TryAdd(closest, closestRecords!);
+                }
             }
 
             DnsQuestionRecord question = response.Question[0];
@@ -5630,8 +5640,12 @@ namespace TechnitiumLibrary.Net.Dns
 
             //An explicitly configured ML-DSA anchor is a mandatory local trust boundary.
             //Choose it independently of the unverified response signers (RFC 6840 section 5.10).
-            foreach (IReadOnlyList<DnsResourceRecord> anchor in GetApplicableMldsaTrustAnchors(response).Values)
-                return anchor;
+            Dictionary<string, IReadOnlyList<DnsResourceRecord>>? anchors = GetApplicableMldsaTrustAnchors(response);
+            if (anchors is not null)
+            {
+                foreach (IReadOnlyList<DnsResourceRecord> anchor in anchors.Values)
+                    return anchor;
+            }
 
             IReadOnlyCollection<string> signersNames = FindSignersNames(response);
             List<DnsResourceRecord> selectedTrustAnchors = new List<DnsResourceRecord>();
@@ -5693,7 +5707,7 @@ namespace TechnitiumLibrary.Net.Dns
                 DnsDatagram? cacheResponse = await QueryCacheAsync(_cache!, newRequest);
                 if (cacheResponse is not null)
                 {
-                    if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse).Count == 0))
+                    if (!_dnssecValidation || (GetApplicableMldsaTrustAnchors(cacheResponse) is null))
                         return cacheResponse;
 
                     //Use the checking-enabled cache view to preserve cached validation failures.
