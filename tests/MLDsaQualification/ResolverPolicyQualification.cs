@@ -534,7 +534,7 @@ internal static partial class ResolverPolicyQualification
             Dictionary<string, bool> policy = new(StringComparer.OrdinalIgnoreCase) { [""] = true };
             foreach (DnsResourceRecord record in new[] { rootKey, delegation, apex })
             {
-                Require((string?)lookup.Invoke(null, [record]) == "", "Valid root authority was not identified.");
+                Require((string)lookup.Invoke(null, [record]) == "", "Valid root authority was not identified.");
                 Require(!(bool)method.Invoke(null, [record, "", policy])!, "Valid root-zone authority was rejected.");
             }
         });
