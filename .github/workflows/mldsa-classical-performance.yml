@@ -1,0 +1,80 @@
+name: ML-DSA O01a classical performance
+
+on:
+  push:
+    branches:
+      - test/mldsa44-authority-policy
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  classical:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify frozen production tree
+        shell: bash
+        run: |
+          git diff --exit-code 2a6dda6227ee95c25b0f486c2338d8d49924c06c HEAD -- ':(glob)TechnitiumLibrary*/**'
+      - name: Matched measurements on one runner
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $report = Join-Path $env:RUNNER_TEMP 'classical-performance'
+          New-Item -ItemType Directory -Force $report | Out-Null
+          if ((dotnet --version).Trim() -ne '10.0.404') { throw 'Incorrect SDK at experiment root' }
+          dotnet --info | Out-File (Join-Path $report 'dotnet-info.txt')
+          if ($IsWindows) { Get-CimInstance Win32_Processor | Format-List * | Out-File (Join-Path $report 'cpu.txt') }
+          else { lscpu | Out-File (Join-Path $report 'cpu.txt') }
+          $controls = [ordered]@{
+            B03 = 'c7589147e3b0815b5591fd9a53970988a6baa1af'
+            O01a = '2a6dda6227ee95c25b0f486c2338d8d49924c06c'
+          }
+          $source = Join-Path $PWD 'tests/ClassicalPerformance'
+          $pin = Join-Path $PWD 'global.json'
+          foreach ($pass in 1, 2) {
+            $order = if ($pass -eq 1) { @('B03', 'O01a') } else { @('O01a', 'B03') }
+            foreach ($id in $order) {
+            $work = Join-Path $env:RUNNER_TEMP "classical-$id"
+            $out = Join-Path $report "pass-$pass/$id"
+            New-Item -ItemType Directory -Force $out | Out-Null
+            git worktree add --detach $work $controls[$id]
+            try {
+              git -C $work rev-parse HEAD | Out-File (Join-Path $out 'production.sha')
+              Copy-Item $pin (Join-Path $work 'global.json') -Force
+              $tests = Join-Path $work 'tests'
+              New-Item -ItemType Directory -Force $tests | Out-Null
+              Copy-Item $source $tests -Recurse
+              Push-Location (Join-Path $tests 'ClassicalPerformance')
+              try {
+                if ((dotnet --version).Trim() -ne '10.0.404') { throw "Incorrect SDK for $id" }
+                dotnet --info | Out-File (Join-Path $out 'dotnet-info.txt')
+                dotnet build -c Release
+                dotnet list package --include-transitive | Out-File (Join-Path $out 'dependencies.txt')
+                dotnet run -c Release --no-build -- --counts (Join-Path $out 'counts.json')
+                dotnet run -c Release --no-build -- --filter '*' --artifacts (Join-Path $out 'benchmark')
+              } finally { Pop-Location }
+            } finally { git worktree remove --force $work }
+            }
+          }
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classical-performance-${{ matrix.os }}
+          path: ${{ runner.temp }}/classical-performance/
+          if-no-files-found: warn

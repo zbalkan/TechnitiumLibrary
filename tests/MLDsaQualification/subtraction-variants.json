@@ -1,0 +1,53 @@
+{
+  "baseline": "4b6cd4259fa8a6334c97e096f22ab3025ed8d0b7",
+  "variants": [
+    {
+      "id": "S01-independent-ds-eligibility",
+      "purpose": "Restore upstream independent digest and algorithm eligibility tests",
+      "edits": [
+        [
+          "        private static bool HasUsableDSRecords(DnsDatagram response, IReadOnlyList<DnsResourceRecord> dsRecords, string ownerName)\n        {\n            //RFC 6840 section 5.2: disregard DS records with an unsupported digest or algorithm.\n            bool hasSupportedDigest = false;\n\n            foreach (DnsResourceRecord record in dsRecords)\n            {\n                DnsDSRecordData ds = (DnsDSRecordData)record.RDATA;\n\n                if (!DnsDSRecordData.IsDigestTypeSupported(ds.DigestType))\n                    continue;\n\n                hasSupportedDigest = true;\n\n                if (DnsDSRecordData.IsDnssecAlgorithmSupported(ds.Algorithm))\n                    return true;\n            }\n\n            response.AddDnsClientExtendedError(hasSupportedDigest ? EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm : EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());\n            return false;\n        }\n\n",
+          ""
+        ],
+        [
+          "\n                                if (!HasUsableDSRecords(response, dsRecords, ownerName))\n                                {\n                                    dsRecords = null;\n                                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                                }\n",
+          "\n                                if (!DnsDSRecordData.IsAnyDigestTypeSupported(dsRecords))\n                                {\n                                    response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());\n                                    dsRecords = null;\n                                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                                }\n\n                                if (!DnsDSRecordData.IsAnyDnssecAlgorithmSupported(dsRecords))\n                                {\n                                    response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm, ownerName.ToLowerInvariant());\n                                    dsRecords = null;\n                                    return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                                }\n"
+        ],
+        [
+          "\n                            if (!HasUsableDSRecords(response, dsRecords, ownerName))\n                            {\n                                dsRecords = null;\n                                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                            }\n",
+          "\n                            if (!DnsDSRecordData.IsAnyDigestTypeSupported(dsRecords))\n                            {\n                                response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDsDigestType, ownerName.ToLowerInvariant());\n                                dsRecords = null;\n                                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                            }\n\n                            if (!DnsDSRecordData.IsAnyDnssecAlgorithmSupported(dsRecords))\n                            {\n                                response.AddDnsClientExtendedError(EDnsExtendedDnsErrorCode.UnsupportedDnsKeyAlgorithm, ownerName.ToLowerInvariant());\n                                dsRecords = null;\n                                return new Tuple<bool, IReadOnlyList<DnsResourceRecord>>(true, dsRecords);\n                            }\n"
+        ]
+      ]
+    },
+    {
+      "id": "S02-dnskey-owner-class-filter",
+      "purpose": "Restore upstream DNSKEY type-only candidate filter",
+      "edits": [
+        [
+          "if ((dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY) || !dnsKeyRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dnsKeyRecord.Class != @class))",
+          "if (dnsKeyRecord.Type != DnsResourceRecordType.DNSKEY)"
+        ]
+      ]
+    },
+    {
+      "id": "S03-ds-type-class-filter",
+      "purpose": "Restore upstream DS owner-only candidate filter",
+      "edits": [
+        [
+          "if ((dsRecord.Type != DnsResourceRecordType.DS) || !dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase) || (dsRecord.Class != @class))",
+          "if (!dsRecord.Name.Equals(ownerName, StringComparison.OrdinalIgnoreCase))"
+        ]
+      ]
+    },
+    {
+      "id": "S04-unsigned-zone-root-match",
+      "purpose": "Restore upstream unsigned-zone matching expression while retaining the strict-boundary guard",
+      "edits": [
+        [
+          "                if (IsWithinZone(domain, unsignedZone))",
+          "                if (domain.Equals(unsignedZone, StringComparison.OrdinalIgnoreCase) || domain.EndsWith(\".\" + unsignedZone, StringComparison.OrdinalIgnoreCase))"
+        ]
+      ]
+    }
+  ]
+}
