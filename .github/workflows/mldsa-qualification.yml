@@ -1,0 +1,131 @@
+name: ML-DSA mandatory qualification
+
+on:
+  push:
+    branches:
+      - test/mldsa44-dnssec-resolver-pr
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify frozen production candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=f4dcfdff796b426b718222230d1b75099618be05
+          git fetch --no-tags --depth=1 origin "$expected"
+          git diff --exit-code "$expected" HEAD -- ':(glob)TechnitiumLibrary*/**'
+          printf 'Qualified production tree matches %s\n' "$expected"
+      - name: Restore DNS library
+        run: dotnet restore TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj
+      - name: Build DNS library
+        run: dotnet build TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj --configuration Release --no-restore
+      - name: Report resolved dependencies
+        run: dotnet list TechnitiumLibrary.Net/TechnitiumLibrary.Net.csproj package --include-transitive
+      - name: Run deterministic ML-DSA qualification
+        run: dotnet run --project tests/MLDsaQualification/MLDsaQualification.csproj --configuration Release
+      - name: Run isolated recursive resolver qualification
+        shell: bash
+        run: |
+          assembly="$PWD/tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll"
+          sudo unshare --net --fork bash -euc '
+            ip link set lo up
+            ip address add 192.0.2.53/32 dev lo
+            ip address add 192.0.2.54/32 dev lo
+            ip address add 192.0.2.55/32 dev lo
+            sysctl -qw net.ipv4.ip_unprivileged_port_start=0
+            exec runuser -u "$1" -- "$2" "$3" --network-qualification
+          ' _ "$USER" "$(command -v dotnet)" "$assembly"
+      - name: Checkout pinned classical baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          path: upstream-baseline
+          persist-credentials: false
+      - name: Run classical differential qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C upstream-baseline rev-parse HEAD)" = 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          mkdir -p "$RUNNER_TEMP/classical-differential" upstream-baseline/tests
+          cp -r tests/ClassicalDifferential upstream-baseline/tests/
+          epoch=$(date +%s)
+          report="$RUNNER_TEMP/classical-differential"
+          git rev-parse HEAD > "$report/candidate.sha"
+          git -C upstream-baseline rev-parse HEAD > "$report/baseline.sha"
+          printf '%s\n' "$epoch" > "$report/fixture-epoch.txt"
+          dotnet run --project upstream-baseline/tests/ClassicalDifferential/ClassicalDifferential.csproj --configuration Release -- "$epoch" "$report/baseline.json"
+          dotnet run --project tests/ClassicalDifferential/ClassicalDifferential.csproj --configuration Release -- "$epoch" "$report/candidate.json"
+          diff -u "$report/baseline.json" "$report/candidate.json"
+          python3 -c 'import json,sys; cases=json.load(open(sys.argv[1])); assert len(cases)==9; assert all(o["expected"]==o["outcome"] for c in cases for o in c["observations"]), cases; print("Classical differential: identical reports for",len(cases),"scenarios")' "$report/candidate.json"
+      - name: Upload classical differential evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classical-differential
+          path: ${{ runner.temp }}/classical-differential/
+          if-no-files-found: warn
+      - name: Run targeted mutation qualification
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/mutation-worktree"
+          report="$RUNNER_TEMP/mutation-qualification"
+          mkdir -p "$report"
+          git rev-parse HEAD > "$report/candidate.sha"
+          git worktree add --detach "$scratch" HEAD
+          trap 'git worktree remove --force "$scratch"' EXIT
+          python3 tests/MLDsaQualification/mutation-qualification.py "$scratch" "$report"
+      - name: Upload mutation qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutation-qualification
+          path: ${{ runner.temp }}/mutation-qualification/
+          if-no-files-found: warn
+
+  interoperability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [migration, pure]
+    env:
+      BIND_IMAGE: internetsystemsconsortium/bind9@sha256:0fb42b0e9fd017d396d77ad5a9302dcf1087601a4792681906e8e0897df127b2
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Build integration harness
+        run: dotnet build tests/DnssecInteroperability/DnssecInteroperability.csproj -c Release
+      - name: Pull pinned BIND image
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/bind-evidence"
+          git rev-parse HEAD > "$RUNNER_TEMP/bind-evidence/candidate.sha"
+          printf '%s\n' "$BIND_IMAGE" > "$RUNNER_TEMP/bind-evidence/image.txt"
+          docker pull "$BIND_IMAGE" 2>&1 | tee "$RUNNER_TEMP/bind-evidence/image-pull.log"
+      - name: Run isolated BIND integration
+        shell: bash
+        run: |
+          bash tests/DnssecInteroperability/bind/run.sh "${{ matrix.profile }}" \
+            tests/DnssecInteroperability/bin/Release/net10.0/DnssecInteroperability.dll \
+            "$RUNNER_TEMP/bind-evidence" "$BIND_IMAGE"
+      - name: Upload interoperability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bind-interoperability-${{ matrix.profile }}
+          path: ${{ runner.temp }}/bind-evidence/
+          if-no-files-found: warn

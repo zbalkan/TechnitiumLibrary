@@ -1,0 +1,160 @@
+name: ML-DSA supplementary public interoperability
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  public-interoperability:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [recursive, cloudflare, google, quad9, adguard]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Run supplementary public interoperability
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/public-dnssec-evidence"
+          mkdir -p "$report"
+          git rev-parse HEAD > "$report/candidate.sha"
+          dotnet --info > "$report/dotnet.txt"
+          dotnet run --project tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- "${{ matrix.profile }}" "$report"
+      - name: Summarise public interoperability
+        if: always()
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/public-dnssec-evidence/results.json"
+          test -f "$report"
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["expected"]==r["executed"]==10; print("Public profile:",r["profile"],"| fully qualified:",r["fullyQualified"],"| counts:",r["counts"])' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload public interoperability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-interoperability-${{ matrix.profile }}
+          path: ${{ runner.temp }}/public-dnssec-evidence/
+          if-no-files-found: warn
+
+  public-classical-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - uses: actions/checkout@v4
+        with:
+          ref: 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          path: upstream-baseline
+          persist-credentials: false
+      - name: Compare live classical recursive behaviour
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/public-classical-differential"
+          mkdir -p "$report/baseline" "$report/candidate" upstream-baseline/tests
+          test "$(git -C upstream-baseline rev-parse HEAD)" = 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          git rev-parse HEAD > "$report/candidate.sha"
+          git -C upstream-baseline rev-parse HEAD > "$report/baseline.sha"
+          cp -r tests/PublicDnssecInteroperability upstream-baseline/tests/
+          baseline_exit=0
+          candidate_exit=0
+          dotnet run --project upstream-baseline/tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- classical-recursive "$report/baseline" || baseline_exit=$?
+          dotnet run --project tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- classical-recursive "$report/candidate" || candidate_exit=$?
+          python3 -c 'import json,sys; from pathlib import Path; p=Path(sys.argv[1]); b,c=[json.loads((p/s/"results.json").read_text()) for s in ("baseline","candidate")]; assert b["expected"]==b["executed"]==c["expected"]==c["executed"]==2; rows=[{k:{"baseline":x[k],"candidate":y[k]} for k in ("name","outcome","diagnostic","remainingCryptoFailures","remainingCryptoValidations")} for x,y in zip(b["results"],c["results"])]; assert all(r["name"]["baseline"]==r["name"]["candidate"] for r in rows); (p/"comparison.json").write_text(json.dumps(rows,indent=2)); print(json.dumps(rows,indent=2))' "$report" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$baseline_exit" = 0
+          test "$candidate_exit" = 0
+      - name: Upload public classical differential
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-classical-differential
+          path: ${{ runner.temp }}/public-classical-differential/
+          if-no-files-found: warn
+
+  timeout-raw-differential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - uses: actions/checkout@v4
+        with:
+          ref: 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          path: upstream-baseline
+          persist-credentials: false
+      - name: Compare raw authoritative TCP retrieval
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/timeout-raw"
+          mkdir -p "$report/baseline" "$report/candidate" upstream-baseline/tests
+          test "$(git -C upstream-baseline rev-parse HEAD)" = 10b6d27b6676d3248ad68d098b52175bafe51e6b
+          git rev-parse HEAD > "$report/candidate.sha"
+          git -C upstream-baseline rev-parse HEAD > "$report/baseline.sha"
+          cp -r tests/PublicDnssecInteroperability upstream-baseline/tests/
+          dotnet run --project upstream-baseline/tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- timeout-raw "$report/baseline"
+          dotnet run --project tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- timeout-raw "$report/candidate"
+      - name: Independent direct TCP control
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/timeout-raw"
+          if ! command -v dig >/dev/null; then
+            echo "dig unavailable" > "$report/dig-status.txt"
+            exit 0
+          fi
+          dig -v > "$report/dig-version.txt"
+          for seconds in 2 3 5 10; do
+            for ip in 173.245.59.122 108.162.192.131; do
+              for name in mldsa44.dnstest.dev alg13.dnstest.dev; do
+                log="$report/dig-$seconds-$ip-$name.txt"
+                status=0
+                dig @"$ip" "$name" DNSKEY +tcp +recurse +cdflag +dnssec +bufsize=1232 +time="$seconds" +tries=1 > "$log" 2>&1 || status=$?
+                printf '\nexit=%s\n' "$status" >> "$log"
+              done
+            done
+          done
+      - name: Upload raw TCP timeout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timeout-raw-differential
+          path: ${{ runner.temp }}/timeout-raw/
+          if-no-files-found: warn
+
+  timeout-recursive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Measure recursive timeout sensitivity
+        shell: bash
+        run: |
+          set -euo pipefail
+          report="$RUNNER_TEMP/timeout-recursive"
+          mkdir -p "$report"
+          git rev-parse HEAD > "$report/candidate.sha"
+          dotnet run --project tests/PublicDnssecInteroperability/PublicDnssecInteroperability.csproj -c Release -- timeout-recursive "$report"
+          python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); assert r["expected"]==r["executed"]==30; assert not any(x["outcome"]=="UNEXPECTED_SECURE" for x in r["results"])' "$report/timeout-results.json"
+      - name: Upload recursive timeout evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: timeout-recursive
+          path: ${{ runner.temp }}/timeout-recursive/
+          if-no-files-found: warn
