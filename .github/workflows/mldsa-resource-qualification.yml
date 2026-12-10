@@ -1,0 +1,71 @@
+name: ML-DSA resource qualification
+
+on:
+  push:
+    branches:
+      - test/mldsa44-dnssec-resolver-pr
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  measurements:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        phase: [crypto, memory, load]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify frozen production tree
+        shell: bash
+        run: git diff --exit-code f4dcfdff796b426b718222230d1b75099618be05 HEAD -- ':(glob)TechnitiumLibrary*/**'
+      - name: Measure resources
+        shell: pwsh
+        working-directory: tests/MLDsaResourceBenchmark
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((dotnet --version).Trim() -ne '10.0.404') { throw 'Incorrect SDK' }
+          $out = Join-Path $env:RUNNER_TEMP 'resource-evidence'
+          New-Item -ItemType Directory -Force $out | Out-Null
+          git rev-parse HEAD | Out-File (Join-Path $out 'qualification.sha')
+          'f4dcfdff796b426b718222230d1b75099618be05' | Out-File (Join-Path $out 'production.sha')
+          dotnet --info | Out-File (Join-Path $out 'dotnet-info.txt')
+          if ($IsWindows) { Get-CimInstance Win32_Processor | Format-List * | Out-File (Join-Path $out 'cpu.txt') }
+          else { lscpu | Out-File (Join-Path $out 'cpu.txt') }
+          dotnet build -c Release
+          dotnet list package --include-transitive | Out-File (Join-Path $out 'dependencies.txt')
+          switch ('${{ matrix.phase }}') {
+            'crypto' {
+              dotnet run -c Release --no-build -- --filter '*' --artifacts (Join-Path $out 'benchmark')
+            }
+            'memory' {
+              foreach ($algorithm in @('ED25519', 'MLDSA44')) {
+                foreach ($size in @(100, 1000, 10000)) {
+                  foreach ($mode in @('parsed', 'cache')) {
+                    dotnet run -c Release --no-build -- --memory $algorithm $size $mode (Join-Path $out "$algorithm-$size-$mode.json")
+                  }
+                }
+              }
+            }
+            'load' {
+              dotnet run -c Release --no-build -- --load (Join-Path $out 'load.jsonl')
+            }
+          }
+      - name: Upload resource evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: resource-${{ matrix.phase }}-${{ matrix.os }}
+          path: ${{ runner.temp }}/resource-evidence/
+          if-no-files-found: warn
