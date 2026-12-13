@@ -77,14 +77,17 @@ jobs:
             output="$evidence/$revision"
             mkdir -p "$output"
             (
-              cd "$revision"
-              dotnet --version
-              dotnet restore TechnitiumLibrary.sln
-              dotnet list TechnitiumLibrary.sln package --include-transitive > "$output/dependencies.txt"
+              cd "$revision" &&
+              dotnet --version &&
+              cp TechnitiumLibrary.sln PqcAssessment.sln &&
+              dotnet sln PqcAssessment.sln remove TechnitiumLibrary.Net.Firewall/TechnitiumLibrary.Net.Firewall.csproj &&
+              dotnet sln PqcAssessment.sln list > "$output/projects.txt" &&
+              dotnet restore PqcAssessment.sln &&
+              dotnet list PqcAssessment.sln package --include-transitive > "$output/dependencies.txt"
             ) 2>&1 | tee "$output/restore.log" || { failed=1; continue; }
             (
               cd "$revision"
-              dotnet "$scanner" scan TechnitiumLibrary.sln --files-root . --output "$output" --sarif --include-hidden --fail-on none --fail-on-partial --verbose
+              dotnet "$scanner" scan PqcAssessment.sln --files-root . --output "$output" --sarif --include-hidden --fail-on none --fail-on-partial --verbose
             ) 2>&1 | tee "$output/scan.log" || failed=1
             for report in pqc-ready.md pqc-ready.sarif pqc-ready.cbom.json; do
               if ! test -s "$output/$report"; then failed=1; fi
@@ -109,7 +112,9 @@ jobs:
               "# PQC inventory (informational)",
               "",
               "CNSA classifications are inventory signals, not DNSSEC acceptance criteria.",
-              "The solution excludes qualification test projects; the separate repository file scan can include fixtures.",
+              "Scope: production solution except TechnitiumLibrary.Net.Firewall (Windows COM; MSB4803 on .NET MSBuild).",
+              "The firewall exclusion is deliberate, not a successful scan of that project. Its source is a Windows firewall COM wrapper.",
+              "Qualification test projects are excluded from code analysis; the separate repository file scan can include fixtures.",
               "The pinned scanner does not model Bouncy Castle ML-DSA APIs.",
               "",
           ]
