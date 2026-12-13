@@ -105,6 +105,13 @@ static void Require(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
+if (args.Contains("--conditional-anchor-qualification"))
+{
+    ResolverPolicyQualification.RunConditionalAnchors(Check);
+    Console.WriteLine($"Conditional anchor qualification: {passed} passed, {failed} failed.");
+    return failed == 0 ? 0 : 1;
+}
+
 if (args.Contains("--malformed-key-qualification"))
 {
     ResolverPolicyQualification.RunMalformedKeys(Check);

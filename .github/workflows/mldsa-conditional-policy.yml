@@ -1,0 +1,86 @@
+name: ML-DSA conditional policy experiments
+
+on:
+  push:
+    branches:
+      - test/mldsa44-conditional-policy
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  experiment:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        variant: [baseline, anchor-comparer, algorithm-predicate, skip-dnskey-reauth, skip-ds-reauth, skip-answer-reauth]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Record baseline and apply independent experiment
+        run: |
+          set -euo pipefail
+          mkdir -p evidence
+          git rev-parse HEAD > evidence/commit.txt
+          git diff --exit-code 381aba1dbc81bc45c0cf39948ade7f2f39752250 HEAD -- ':(glob)TechnitiumLibrary*/**' || {
+            git fetch --no-tags --depth=1 origin 381aba1dbc81bc45c0cf39948ade7f2f39752250
+            git diff --exit-code 381aba1dbc81bc45c0cf39948ade7f2f39752250 HEAD -- ':(glob)TechnitiumLibrary*/**'
+          }
+          python tests/MLDsaQualification/conditional-policy.py "${{ matrix.variant }}" > evidence/variant.diff
+      - name: Build qualification harness
+        run: |
+          set -o pipefail
+          dotnet build tests/MLDsaQualification/MLDsaQualification.csproj -c Release | tee evidence/build.log
+      - name: Run existing deterministic qualification
+        run: |
+          set +e
+          dotnet tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll > evidence/deterministic.log 2>&1
+          rc=$?
+          cat evidence/deterministic.log
+          echo "$rc" > evidence/deterministic.exit
+          exit 0
+      - name: Run mixed-case anchor qualification
+        run: |
+          set +e
+          dotnet tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll --conditional-anchor-qualification > evidence/anchors.log 2>&1
+          rc=$?
+          cat evidence/anchors.log
+          echo "$rc" > evidence/anchors.exit
+          exit 0
+      - name: Check evidence completeness and controls
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+          variant = os.environ["VARIANT"]
+          for name, prefix, total in [("deterministic", "ML-DSA qualification", 172), ("anchors", "Conditional anchor qualification", 18)]:
+              log = Path(f"evidence/{name}.log").read_text(encoding="utf-8", errors="replace")
+              rc = int(Path(f"evidence/{name}.exit").read_text())
+              matches = re.findall(rf"^{prefix}: (\d+) passed, (\d+) failed\.$", log, re.M)
+              assert len(matches) == 1, (name, "missing summary")
+              passed, failed = map(int, matches[0])
+              assert passed + failed == total and rc == int(failed > 0), (name, passed, failed, rc)
+              if name == "deterministic" and not variant.startswith("skip-"):
+                  assert failed == 0, (variant, name, failed)
+              if name == "anchors" and variant == "anchor-comparer":
+                  assert failed == 0, (variant, name, failed)
+              print(f"{variant}: {name}: {passed} passed, {failed} failed")
+          PY
+      - name: Upload experiment evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: conditional-${{ matrix.os }}-${{ matrix.variant }}
+          path: evidence/
+          if-no-files-found: error
