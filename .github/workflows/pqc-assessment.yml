@@ -1,0 +1,160 @@
+name: PQC assessment
+
+on:
+  push:
+    branches:
+      - test/mldsa44-dnssec-resolver-pr
+    paths:
+      - '.github/workflows/pqc-assessment.yml'
+      - 'TechnitiumLibrary*/**'
+      - 'TechnitiumLibrary.sln'
+      - 'global.json'
+      - '.editorconfig'
+      - '**/Directory.Build.*'
+      - '**/Directory.Packages.props'
+      - '**/NuGet.Config'
+      - '**/nuget.config'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  assess:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SCANNER_SHA: 69b611f29b12a99f9ee23b0dae953f2205970086
+      BASELINE_SHA: 10b6d27b6676d3248ad68d098b52175bafe51e6b
+      DOTNET_NOLOGO: true
+      DOTNET_CLI_TELEMETRY_OPTOUT: '1'
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v4
+        with:
+          path: candidate
+          persist-credentials: false
+      - name: Checkout classical baseline
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.BASELINE_SHA }}
+          path: baseline
+          persist-credentials: false
+      - name: Checkout pinned scanner source
+        uses: actions/checkout@v4
+        with:
+          repository: raulkivi/pqc-ready-dotnet
+          ref: ${{ env.SCANNER_SHA }}
+          path: scanner
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Record provenance and build scanner
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/pqc-evidence"
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C baseline rev-parse HEAD)" = "$BASELINE_SHA"
+          test "$(git -C scanner rev-parse HEAD)" = "$SCANNER_SHA"
+          cp candidate/global.json global.json
+          {
+            printf 'candidate=%s\nbaseline=%s\nscanner=%s\n' "$GITHUB_SHA" "$BASELINE_SHA" "$SCANNER_SHA"
+            dotnet --info
+          } | tee "$RUNNER_TEMP/pqc-evidence/provenance.txt"
+          cd scanner
+          dotnet restore src/PqcReady.Tool/PqcReady.Tool.csproj --locked-mode
+          dotnet build src/PqcReady.Tool/PqcReady.Tool.csproj --configuration Release --no-restore --output "$RUNNER_TEMP/pqc-tool"
+      - name: Assess baseline and candidate
+        shell: bash
+        run: |
+          set -euo pipefail
+          evidence="$RUNNER_TEMP/pqc-evidence"
+          scanner="$RUNNER_TEMP/pqc-tool/pqc-ready.dll"
+          failed=0
+          for revision in baseline candidate; do
+            output="$evidence/$revision"
+            mkdir -p "$output"
+            (
+              cd "$revision"
+              dotnet --version
+              dotnet restore TechnitiumLibrary.sln
+              dotnet list TechnitiumLibrary.sln package --include-transitive > "$output/dependencies.txt"
+            ) 2>&1 | tee "$output/restore.log" || { failed=1; continue; }
+            (
+              cd "$revision"
+              dotnet "$scanner" scan TechnitiumLibrary.sln --files-root . --output "$output" --sarif --include-hidden --fail-on none --fail-on-partial --verbose
+            ) 2>&1 | tee "$output/scan.log" || failed=1
+            for report in pqc-ready.md pqc-ready.sarif pqc-ready.cbom.json; do
+              if ! test -s "$output/$report"; then failed=1; fi
+            done
+          done
+          exit "$failed"
+      - name: Summarise inventory and compare revisions
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - "$RUNNER_TEMP/pqc-evidence" "$GITHUB_STEP_SUMMARY" <<'PY'
+          import collections
+          import json
+          import pathlib
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          summary = pathlib.Path(sys.argv[2])
+          inventories = {}
+          lines = [
+              "# PQC inventory (informational)",
+              "",
+              "CNSA classifications are inventory signals, not DNSSEC acceptance criteria.",
+              "The solution excludes qualification test projects; the separate repository file scan can include fixtures.",
+              "The pinned scanner does not model Bouncy Castle ML-DSA APIs.",
+              "",
+          ]
+          for revision in ("baseline", "candidate"):
+              path = root / revision / "pqc-ready.sarif"
+              report = root / revision / "pqc-ready.md"
+              lines.extend([f"## {revision}", ""])
+              if not path.is_file() or not report.is_file():
+                  lines.extend(["Assessment report unavailable.", ""])
+                  continue
+              lines.extend([report.read_text(encoding="utf-8"), ""])
+              results = [
+                  result
+                  for run in json.loads(path.read_text(encoding="utf-8"))["runs"]
+                  for result in run.get("results", [])
+              ]
+              counts = collections.Counter()
+              for result in results:
+                  locations = result.get("locations", [])
+                  uri = locations[0]["physicalLocation"]["artifactLocation"]["uri"] if locations else "(unknown)"
+                  counts[(result["ruleId"], uri, result.get("message", {}).get("text", ""))] += 1
+              inventories[revision] = counts
+          if len(inventories) == 2:
+              lines.extend(["## Finding-count delta (rule, path, message; line shifts ignored)", ""])
+              baseline, candidate = inventories["baseline"], inventories["candidate"]
+              for label, delta in (("Added", candidate - baseline), ("Removed", baseline - candidate)):
+                  lines.extend([f"### {label}", ""])
+                  if not delta:
+                      lines.extend(["None.", ""])
+                  for (rule, path, message), count in sorted(delta.items()):
+                      lines.append(f"- {count} × {rule}: {path} — {message}")
+                  lines.append("")
+          else:
+              lines.extend(["Comparison incomplete.", ""])
+          text = "\n".join(lines)
+          (root / "comparison.md").write_text(text, encoding="utf-8")
+          with summary.open("a", encoding="utf-8") as stream:
+              stream.write(text + "\n")
+          print(text)
+          PY
+      - name: Upload PQC evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqc-assessment
+          path: ${{ runner.temp }}/pqc-evidence/
+          if-no-files-found: error
+          retention-days: 30
