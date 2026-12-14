@@ -88,6 +88,69 @@ DnsDatagram AddressReply(string scenario)
 string[] Describe(IReadOnlyList<DnsResourceRecord> records) =>
     records.Select(r => $"{r.Name.ToLowerInvariant()}:{r.Type}:{r.Class}:{r.DnssecStatus}").ToArray();
 
+if (args.Contains("--anchor-scope"))
+{
+    const string targetZone = "other.example.net";
+    const string target = "www." + targetZone;
+    List<object> anchorResults = new();
+    foreach (bool crossZone in new[] { false, true })
+    foreach (bool mixedCase in new[] { false, true })
+    foreach (bool viaProperty in new[] { false, true })
+    {
+        FixtureClient client = new(new()
+        {
+            [(zone, DnsResourceRecordType.DNSKEY)] = () => KeyReply(zone),
+            [(targetZone, DnsResourceRecordType.DNSKEY)] = () => KeyReply(targetZone),
+            [(host, DnsResourceRecordType.A)] = () =>
+            {
+                DnsResourceRecord address = new(crossZone ? target : host, DnsResourceRecordType.A, DnsClass.IN, ttl, new DnsARecordData(IPAddress.Parse("192.0.2.1")));
+                if (!crossZone)
+                    return Reply(host, DnsResourceRecordType.A, [address, Sign([address], zone)]);
+                DnsResourceRecord alias = new(host, DnsResourceRecordType.CNAME, DnsClass.IN, ttl, new DnsCNAMERecordData(target));
+                return Reply(host, DnsResourceRecordType.A, [alias, Sign([alias], zone), address, Sign([address], targetZone)]);
+            }
+        });
+        void Configure(string owner, bool upper)
+        {
+            string name = upper ? owner.ToUpperInvariant() : owner;
+            DnsDSRecordData ds = ((DnsDNSKEYRecordData)Key(owner).RDATA).CreateDS(name, DnssecDigestType.SHA256);
+            if (viaProperty)
+                client.TrustAnchors.Add(name, [new(name, DnsResourceRecordType.DS, DnsClass.IN, 0, ds)]);
+            else
+                client.AddTrustAnchor(name, ds);
+        }
+        Configure(zone, mixedCase && !crossZone);
+        if (crossZone)
+            Configure(targetZone, mixedCase);
+        string outcome;
+        try
+        {
+            DnsDatagram response = await client.ResolveAsync(new DnsQuestionRecord(host, DnsResourceRecordType.A, DnsClass.IN));
+            DnsResourceRecord[] answer = response.Answer.Where(r => r.Type != DnsResourceRecordType.RRSIG).ToArray();
+            outcome = response.RCODE == DnsResponseCode.NoError && answer.Length == (crossZone ? 2 : 1)
+                && answer.All(r => r.DnssecStatus == DnssecStatus.Secure) ? "Secure" : "UnexpectedResponse";
+        }
+        catch (InvalidOperationException ex) when (ex.Message.StartsWith("Unexpected fixture query:") && client.Queries.LastOrDefault() == ":DNSKEY")
+        {
+            // No root key in this fixture: observe path selection, not a DNSSEC verdict.
+            outcome = "RootFallback";
+        }
+        anchorResults.Add(new { crossZone, mixedCase, viaProperty, outcome, queries = client.Queries.ToArray() });
+    }
+
+    foreach (bool viaProperty in new[] { false, true })
+    {
+        FixtureClient client = new(new());
+        if (viaProperty)
+            _ = client.TrustAnchors;
+        client.AddTrustAnchor(zone, Ds(zone));
+        client.AddTrustAnchor(zone.ToUpperInvariant(), Ds(zone));
+        anchorResults.Add(new { viaProperty, outcome = client.TrustAnchors.Count == 2 ? "SplitAnchorIdentity" : "MergedAnchorIdentity" });
+    }
+    File.WriteAllText(args[1], JsonSerializer.Serialize(anchorResults, new JsonSerializerOptions { WriteIndented = true }));
+    return;
+}
+
 List<object> results = new();
 foreach (string scenario in new[] { "positive", "corrupt", "expired", "wildcard", "wildcard-no-proof", "nsec-nodata", "nsec3-nodata", "delegation", "warm-cache" })
 {
