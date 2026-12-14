@@ -33,6 +33,14 @@ jobs:
         run: |
           set -o pipefail
           dotnet tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll |& tee "$RUNNER_TEMP/parameter-evidence/full.log"
+      - name: Qualify targeted parameter mutations
+        shell: bash
+        run: |
+          set -euo pipefail
+          scratch="$RUNNER_TEMP/parameter-mutation-worktree"
+          git worktree add --detach "$scratch" HEAD
+          trap 'git worktree remove --force "$scratch"' EXIT
+          python3 tests/MLDsaQualification/parameter-mutation-qualification.py "$scratch" "$RUNNER_TEMP/parameter-evidence/mutations"
       - name: Upload evidence
         if: always()
         uses: actions/upload-artifact@v4

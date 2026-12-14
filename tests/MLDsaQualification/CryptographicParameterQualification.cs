@@ -167,11 +167,34 @@ internal static partial class ResolverPolicyQualification
         check("Identity: RRSIG algorithm mismatch", () =>
         {
             DnsResourceRecord key = Key(DnssecAlgorithm.MLDSA44);
-            DnsResourceRecord[] rrset = Mx();
-            DnsRRSIGRecordData original = (DnsRRSIGRecordData)Sign(rrset, key).RDATA;
-            DnsRRSIGRecordData wrong = new(DnsResourceRecordType.MX, DnssecAlgorithm.ED25519, 2, Ttl, Now + 86400, Now - 86400, ((DnsDNSKEYRecordData)key.RDATA).ComputedKeyTag, Zone, original.Signature);
-            Validate(rrset, [new(Zone, DnsResourceRecordType.RRSIG, DnsClass.IN, Ttl, wrong)], [key], Policy(true), false);
+            DnsDNSKEYRecordData data = (DnsDNSKEYRecordData)key.RDATA;
+            foreach (bool strict in new[] { false, true })
+            {
+                DnsResourceRecord[] rrset = Mx();
+                DnsRRSIGRecordData Header(byte[] sig) => new(DnsResourceRecordType.MX, DnssecAlgorithm.ED25519, 2, Ttl, Now + 86400, Now - 86400, data.ComputedKeyTag, Zone, sig);
+                Require(DnsRRSIGRecordData.TryGetRRSetHash(Header([]), rrset, out byte[] message, out _), "Canonicalisation failed.");
+                byte[] sig = ParameterSignature(new MLDsaSigner(MLDsaParameters.ml_dsa_44, true), MlKey(Zone), message);
+                Require(data.PublicKey.IsSignatureValid(message, sig, default), "Cross-algorithm fixture is not cryptographically valid.");
+                DnsRRSIGRecordData wrong = Header(sig);
+                Require(!wrong.IsSignatureValid(rrset, [key], out _), "RRSIG accepted mismatching algorithm.");
+                Validate(rrset, [new(Zone, DnsResourceRecordType.RRSIG, DnsClass.IN, Ttl, wrong)], [key], Policy(strict), false);
+            }
         });
+
+        foreach (bool strict in new[] { false, true })
+        {
+            check("Identity: unknown algorithm alongside valid path, strict=" + strict, () =>
+            {
+                DnsResourceRecord key = Key(strict ? DnssecAlgorithm.MLDSA44 : DnssecAlgorithm.ED25519);
+                DnssecAlgorithm unknown = (DnssecAlgorithm)250;
+                DnsDNSKEYRecordData unknownData = new(DnsDnsKeyFlag.ZoneKey, 3, unknown, DnssecPublicKey.Parse(unknown, ml.Raw));
+                DnsResourceRecord unknownKey = new(Zone, DnsResourceRecordType.DNSKEY, DnsClass.IN, Ttl, unknownData);
+                DnsResourceRecord[] rrset = Mx();
+                DnsResourceRecord unknownSig = new(Zone, DnsResourceRecordType.RRSIG, DnsClass.IN, Ttl,
+                    new DnsRRSIGRecordData(DnsResourceRecordType.MX, unknown, 2, Ttl, Now + 86400, Now - 86400, unknownData.ComputedKeyTag, Zone, ml.Signature));
+                Validate(rrset, [unknownSig, Sign(rrset, key)], [unknownKey, key], Policy(strict), true);
+            });
+        }
 
         foreach (int bits in new[] { 3072, 4096 })
         foreach (DnssecAlgorithm algorithm in new[] { DnssecAlgorithm.RSASHA256, DnssecAlgorithm.RSASHA512 })
