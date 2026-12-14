@@ -1,0 +1,42 @@
+name: ML-DSA cryptographic parameter qualification
+on:
+  push:
+    branches:
+      - test/mldsa44-cryptographic-parameters
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Verify unchanged production tree
+        run: git diff --exit-code b884266b97bb8a2e67ebde79b9652e8c4fa7f01a HEAD -- ':(glob)TechnitiumLibrary*/**'
+      - name: Build qualification
+        run: dotnet build tests/MLDsaQualification/MLDsaQualification.csproj -c Release
+      - name: Run focused parameter qualification
+        shell: bash
+        run: |
+          set -o pipefail
+          mkdir -p "$RUNNER_TEMP/parameter-evidence"
+          dotnet tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll --crypto-parameter-qualification |& tee "$RUNNER_TEMP/parameter-evidence/focused.log"
+      - name: Run existing deterministic qualification
+        shell: bash
+        run: |
+          set -o pipefail
+          dotnet tests/MLDsaQualification/bin/Release/net10.0/MLDsaQualification.dll |& tee "$RUNNER_TEMP/parameter-evidence/full.log"
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cryptographic-parameter-evidence
+          path: ${{ runner.temp }}/parameter-evidence/
+          if-no-files-found: warn

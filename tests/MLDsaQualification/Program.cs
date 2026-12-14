@@ -105,6 +105,13 @@ static void Require(bool condition, string message)
         throw new InvalidOperationException(message);
 }
 
+if (args.Contains("--crypto-parameter-qualification"))
+{
+    ResolverPolicyQualification.RunCryptographicParameters(Check);
+    Console.WriteLine($"ML-DSA qualification: {passed} passed, {failed} failed.");
+    return failed == 0 ? 0 : 1;
+}
+
 if (args.Contains("--malformed-key-qualification"))
 {
     ResolverPolicyQualification.RunMalformedKeys(Check);
@@ -224,6 +231,7 @@ else
     });
 
     ResolverPolicyQualification.RunMalformedKeys(Check);
+    ResolverPolicyQualification.RunCryptographicParameters(Check);
     ResolverPolicyQualification.RunProvenance(Check);
     ResolverPolicyQualification.RunAnchorOrdering(Check);
     ResolverPolicyQualification.RunZoneMembership(Check);
