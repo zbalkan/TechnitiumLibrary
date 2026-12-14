@@ -99,3 +99,57 @@ jobs:
           name: conditional-${{ matrix.os }}-${{ matrix.variant }}
           path: evidence/
           if-no-files-found: error
+
+  classical-anchor-scope:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.404'
+      - name: Checkout pre-ML-DSA prerequisite revision
+        uses: actions/checkout@v4
+        with:
+          ref: b71b1bc8893e7d24637743112ec810b762287253
+          path: classical-baseline
+          persist-credentials: false
+      - name: Compare identical classical trust anchor fixtures
+        run: |
+          set -euo pipefail
+          mkdir -p evidence classical-baseline/tests
+          cp -r tests/ClassicalDifferential classical-baseline/tests/
+          epoch=$(date +%s)
+          git rev-parse HEAD > evidence/candidate.sha
+          git -C classical-baseline rev-parse HEAD > evidence/baseline.sha
+          dotnet run --project classical-baseline/tests/ClassicalDifferential/ClassicalDifferential.csproj -c Release -- "$epoch" evidence/baseline.json --anchor-scope
+          dotnet run --project tests/ClassicalDifferential/ClassicalDifferential.csproj -c Release -- "$epoch" evidence/candidate.json --anchor-scope
+          python - <<'PY'
+          import json
+          from pathlib import Path
+          a = json.loads(Path("evidence/baseline.json").read_text())
+          b = json.loads(Path("evidence/candidate.json").read_text())
+          print(json.dumps({"baseline": a, "candidate": b}, indent=2))
+          assert len(a) == len(b) == 10
+          assert a == b, "Classical anchor observations differ between revisions"
+          for entry in a:
+              if "crossZone" in entry:
+                  expected = "RootFallback" if entry["crossZone"] or entry["mixedCase"] else "Secure"
+                  assert entry["outcome"] == expected, entry
+              else:
+                  assert entry["outcome"] == "SplitAnchorIdentity", entry
+          PY
+      - name: Upload scope evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: classical-anchor-scope-${{ matrix.os }}
+          path: evidence/
+          if-no-files-found: error
